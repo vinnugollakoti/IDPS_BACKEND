@@ -94,11 +94,13 @@ router.get("/attendance/:studentId", async (req: AuthRequest, res: Response) => 
       if (Number.isNaN(start.getTime())) return res.status(400).json({ message: "Invalid month" });
       end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
     }
-    const sessions = await prisma.attendanceSession.findMany({ where: { classId: linked.student.classId, date: { gte: start, lt: end } }, orderBy: { date: "asc" }, include: { attendances: { where: { studentId }, select: { status: true } } } });
-    const records = sessions.map(session => ({ date: session.date.toISOString().slice(0, 10), status: session.attendances[0]?.status ?? "ABSENT" }));
+    const sessions = await prisma.attendanceSession.findMany({ where: { classId: linked.student.classId, date: { gte: start, lt: end } }, orderBy: { date: "asc" }, include: { attendances: { where: { studentId }, select: { status: true, afternoonStatus: true } } } });
+    const records = sessions.map(session => { const morning = session.attendances[0]?.status ?? "ABSENT"; const afternoon = session.attendances[0]?.afternoonStatus ?? morning; return { date: session.date.toISOString().slice(0, 10), status: morning === "PRESENT" && afternoon === "PRESENT" ? "PRESENT" : morning === "ABSENT" && afternoon === "ABSENT" ? "ABSENT" : "HALF_DAY", morningStatus: morning, afternoonStatus: afternoon }; });
     const present = records.filter(item => item.status === "PRESENT").length;
+    const halfDays = records.filter(item => item.status === "HALF_DAY").length;
+    const absent = records.filter(item => item.status === "ABSENT").length;
     const workingDays = records.length;
-    return res.json({ studentId, month, summary: { workingDays, present, absent: workingDays - present, percentage: workingDays ? Math.round((present / workingDays) * 1000) / 10 : 0 }, records });
+    return res.json({ studentId, month, summary: { workingDays, present, absent, halfDays, equivalentPresent: present + halfDays / 2, percentage: workingDays ? Math.round(((present + halfDays / 2) / workingDays) * 1000) / 10 : 0 }, records });
   } catch (error) { console.error("GET /parent/attendance", error); return res.status(500).json({ message: "Could not fetch student attendance" }); }
 });
 

@@ -398,6 +398,7 @@ model Attendance {
   student   Student @relation(fields: [studentId], references: [id])
 
   status AttendanceStatus
+  afternoonStatus AttendanceStatus?
 
   createdAt DateTime @default(now())
 
