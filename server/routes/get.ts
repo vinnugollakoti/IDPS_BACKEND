@@ -99,7 +99,7 @@ router.get("/get-classes", auth, listPage("name", ["name", "section"]), async(re
 
         const authUserId = resolveAuthUserId(req.user);
 
-        const { classes: where, students: visibleStudents } = rosterScope(req.user.role, authUserId);
+        const { classes: where } = rosterScope(req.user.role, authUserId);
         const cacheKey = `get-classes:${req.user.role}:${authUserId}`;
         const cacheable = !res.locals.page && req.user.role !== "TEACHER" && req.user.role !== "PARENT";
         const cached = cacheable && serverCache.get(cacheKey);
@@ -143,21 +143,6 @@ router.get("/get-classes", auth, listPage("name", ["name", "section"]), async(re
                             }
                         }
                     }
-                },
-                attendanceSessions: {
-                    take: 10,
-                    orderBy: {
-                        date: "desc"
-                    },
-                    include: {
-                        attendances: { where: { student: visibleStudents } },
-                        takenBy: {
-                            select: {
-                                id: true,
-                                name: true,
-                            }
-                        }
-                    }
                 }
             },
             ...pageQuery(res.locals.page)
@@ -165,8 +150,8 @@ router.get("/get-classes", auth, listPage("name", ["name", "section"]), async(re
 
         if (cacheable) serverCache.set(cacheKey, classes, 30);
         res.json({message: "Fetched classess successfully", ...listRows(classes, res.locals.page)})
-    } catch(err) {
-        console.log(err)
+    } catch(err: any) {
+        console.error("[/get/get-classes]", { code: err?.code, type: err?.name, message: err?.message });
         return res.status(500).json({message: "Error in fetching the classes"});
     }
 })
