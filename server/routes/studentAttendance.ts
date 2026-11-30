@@ -3,6 +3,7 @@ import prisma from "../prisma/client";
 import { AuthRequest, auth, isStaffRole } from "../middleware/auth";
 import { assignedTeacherClassIds as classIdsForTeacher } from "../lib/teacherClassScope";
 import { resolveAuthUserId } from "../lib/authIdentity";
+import { logAudit } from "../utils/audit";
 
 const router = express.Router();
 const dayStart = (value?: string) => {
@@ -80,6 +81,30 @@ router.post("/batch-sync", auth, async (req: AuthRequest, res: Response) => {
   }
 });
 
+router.put("/afternoon/:studentId", auth, async (req: AuthRequest, res: Response) => {
+  try {
+    if (!isStaffRole(req.user.role)) return res.status(403).json({ message: "Only school staff can update attendance" });
+    const studentId = Number(req.params.studentId);
+    const date = dayStart(req.body?.date);
+    const status = req.body?.status;
+    if (!Number.isSafeInteger(studentId) || studentId <= 0 || !Number.isFinite(date.getTime()) || !["PRESENT", "ABSENT"].includes(status)) {
+      return res.status(400).json({ message: "Valid student, school date, and afternoon status are required" });
+    }
+    const teacherClassIds = await assignedTeacherClassIds(req);
+    const student = await prisma.student.findFirst({ where: { id: studentId, ...(req.user.role === "TEACHER" ? { classId: { in: teacherClassIds || [] } } : {}) }, select: { id: true, name: true, classId: true } });
+    if (!student) return res.status(403).json({ message: "Student is not in an assigned class" });
+    const session = await prisma.attendanceSession.findUnique({ where: { classId_date: { classId: student.classId, date } }, select: { id: true } });
+    if (!session) return res.status(409).json({ message: "Morning attendance has not been recorded for this class and date" });
+    const updated = await prisma.attendance.updateMany({ where: { sessionId: session.id, studentId, status: "PRESENT" }, data: { afternoonStatus: status } });
+    if (!updated.count) return res.status(409).json({ message: "Record morning attendance before changing the afternoon status" });
+    await logAudit({ req, action: "UPDATE_AFTERNOON_ATTENDANCE", tag: "ATTENDANCE", details: `${student.name} (${studentId}) marked ${status.toLowerCase()} for the afternoon of ${date.toISOString().slice(0, 10)}. Morning attendance remains present.`, entityType: "Student", entityId: studentId });
+    return res.json({ message: status === "ABSENT" ? "Afternoon marked absent" : "Afternoon marked present", data: { studentId, date: date.toISOString().slice(0, 10), morning: "PRESENT", afternoon: status } });
+  } catch (error) {
+    console.error("[Afternoon Attendance]", error);
+    return res.status(500).json({ message: "Could not update afternoon attendance" });
+  }
+});
+
 router.get("/analytics", auth, async (req: AuthRequest, res: Response) => {
   try {
     if (!isStaffRole(req.user.role)) return res.status(403).json({ message: "Only school staff can view attendance" });
@@ -106,10 +131,12 @@ router.get("/analytics", auth, async (req: AuthRequest, res: Response) => {
         date,
         ...(classId ? { classId } : allowedClassIds ? { classId: { in: allowedClassIds } } : {}),
       },
-      select: { attendances: { where: { status: "PRESENT" }, select: { studentId: true } } },
+      select: { attendances: { select: { studentId: true, status: true, afternoonStatus: true } } },
     });
-    const presentIds = new Set(sessions.flatMap((session) => session.attendances.map((attendance) => attendance.studentId)));
-    res.json({ message: "Attendance analytics fetched", data: { total: students.length, present: presentIds.size, absent: Math.max(0, students.length - presentIds.size), students: students.map((student) => ({ ...student, present: presentIds.has(student.id) })) } });
+    const attendanceByStudent = new Map(sessions.flatMap((session) => session.attendances.map((attendance) => [attendance.studentId, attendance] as const)));
+    const present = students.filter((student) => attendanceByStudent.get(student.id)?.status === "PRESENT").length;
+    const halfDays = students.filter((student) => { const attendance = attendanceByStudent.get(student.id); return attendance?.status === "PRESENT" && attendance.afternoonStatus === "ABSENT"; }).length;
+    res.json({ message: "Attendance analytics fetched", data: { total: students.length, present, absent: Math.max(0, students.length - present), halfDays, equivalentPresent: present - halfDays / 2, students: students.map((student) => { const attendance = attendanceByStudent.get(student.id); return { ...student, present: attendance?.status === "PRESENT", morningStatus: attendance?.status ?? "ABSENT", afternoonStatus: attendance?.afternoonStatus ?? attendance?.status ?? "ABSENT" }; }) } });
   } catch (error: any) {
     res.status(500).json({ message: "Failed to fetch attendance analytics", error: error?.message });
   }
