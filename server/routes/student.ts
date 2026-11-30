@@ -1151,6 +1151,14 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
         }
 
         void serverCache.clear();
+        await logAudit({
+            req,
+            action: "BULK_FEE_INGEST",
+            tag: "FEE",
+            details: `[FEE IMPORT COMPLETED] Academic year ${academicYear}. ${results.matchedCount} student row(s) updated, ${results.feesUpserted} fee record(s) processed, ${results.paymentsRecorded} new payment(s) recorded, ${results.unmatchedRecords.length} row(s) not imported. Class ID: ${targetClassId || "all"}.`,
+            entityType: "Class",
+            entityId: targetClassId || undefined,
+        });
 
         return res.json({
             message: "Fee ingestion completed successfully",
@@ -1271,7 +1279,7 @@ router.post("/create-fee", auth, async(req: AuthRequest, res: Response) => {
         });
         const studentNameStr = studentInfo ? `${studentInfo.name} (#${studentInfo.admissionno || studentInfo.id})` : `Student ID #${studentId}`;
 
-        void logAudit({
+        await logAudit({
             req,
             action: "CREATE_FEE",
             tag: "FEE",
@@ -1343,7 +1351,7 @@ router.post("/create-class-fee", auth, async(req: AuthRequest, res: Response) =>
         });
         const classNameStr = classObj ? `${classObj.name}-${classObj.section}` : `Class ID #${classId}`;
 
-        void logAudit({
+        await logAudit({
             req,
             action: "CREATE_CLASS_FEE",
             tag: "FEE",
@@ -1448,7 +1456,7 @@ router.post("/create-payment", auth, async(req: AuthRequest, res: Response) => {
         const stName = feeWithStudent?.student ? `${feeWithStudent.student.name} (#${feeWithStudent.student.admissionno || feeWithStudent.student.id})` : `Student Fee ID #${targetFeeId}`;
         const feeCategory = feeWithStudent ? feeWithStudent.title || feeWithStudent.type : 'Fee';
 
-        void logAudit({
+        await logAudit({
             req,
             action: "CREATE_PAYMENT",
             tag: "FEE",
@@ -1538,7 +1546,7 @@ router.put("/update-fee/:id", auth, async(req: AuthRequest, res: Response) => {
         const changeDir = diff > 0 ? `INCREASED by +₹${diff.toLocaleString('en-IN')}` : diff < 0 ? `DECREASED by -₹${Math.abs(diff).toLocaleString('en-IN')}` : 'Unchanged total';
         const stNameStr = (updatedFee as any).student ? `${(updatedFee as any).student.name} (#${(updatedFee as any).student.admissionno || (updatedFee as any).student.id})` : `Student ID #${fee_.studentId}`;
 
-        void logAudit({
+        await logAudit({
             req,
             action: "UPDATE_FEE",
             tag: "FEE",
@@ -1624,7 +1632,7 @@ router.put("/update-payment/:id", auth, async(req: AuthRequest, res: Response) =
         const amtDiff = newAmt - oldAmt;
         const amtChangeStr = amtDiff > 0 ? `amount INCREASED by +₹${amtDiff.toLocaleString('en-IN')}` : amtDiff < 0 ? `amount DECREASED by -₹${Math.abs(amtDiff).toLocaleString('en-IN')}` : 'amount unchanged';
 
-        void logAudit({
+        await logAudit({
             req,
             action: "UPDATE_PAYMENT",
             tag: "FEE",

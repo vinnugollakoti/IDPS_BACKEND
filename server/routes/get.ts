@@ -596,6 +596,27 @@ router.get("/get-audit-logs", auth, async (req: AuthRequest, res: Response) => {
             }),
         ]);
 
+        // Resolve fee targets in two batched queries, including older logs whose
+        // free-text details did not include the student's name.
+        const feeIds = logs.filter((log) => log.tag === "FEE" && log.entityType === "Fee")
+            .map((log) => Number(log.entityId)).filter((id) => Number.isSafeInteger(id) && id > 0);
+        const paymentIds = logs.filter((log) => log.tag === "FEE" && log.entityType === "Payment")
+            .map((log) => Number(log.entityId)).filter((id) => Number.isSafeInteger(id) && id > 0);
+        const [feeTargets, paymentTargets] = await Promise.all([
+            feeIds.length ? prisma.fee.findMany({ where: { id: { in: feeIds } }, select: { id: true, student: { select: { id: true, name: true, studentCode: true, class: { select: { name: true, section: true } } } } } }) : [],
+            paymentIds.length ? prisma.payment.findMany({ where: { id: { in: paymentIds } }, select: { id: true, fee: { select: { student: { select: { id: true, name: true, studentCode: true, class: { select: { name: true, section: true } } } } } } } }) : [],
+        ]);
+        const feeStudent = new Map(feeTargets.map((fee) => [fee.id, fee.student]));
+        const paymentStudent = new Map(paymentTargets.map((payment) => [payment.id, payment.fee.student]));
+        const enrichedLogs = logs.map((log) => ({
+            ...log,
+            student: log.tag === "FEE" && log.entityType === "Fee"
+                ? feeStudent.get(Number(log.entityId)) ?? null
+                : log.tag === "FEE" && log.entityType === "Payment"
+                    ? paymentStudent.get(Number(log.entityId)) ?? null
+                    : null,
+        }));
+
         return res.json({
             message: "Fetched audit logs successfully",
             pagination: {
@@ -604,7 +625,7 @@ router.get("/get-audit-logs", auth, async (req: AuthRequest, res: Response) => {
                 limit: limitNum,
                 totalPages: Math.ceil(totalCount / limitNum),
             },
-            data: logs,
+            data: enrichedLogs,
         });
     } catch (err) {
         console.error("Error fetching audit logs:", err);
