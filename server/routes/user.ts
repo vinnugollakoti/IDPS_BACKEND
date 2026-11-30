@@ -395,16 +395,17 @@ router.put("/me", auth, async (req: AuthRequest, res: Response) => {
         ...(honorific !== undefined ? { honorific: honorific || null } : {}),
         ...(gender !== undefined ? { gender } : {}),
         ...(!current.teacher && !current.parent && phone !== undefined ? { phone: phone || null } : {}),
-        ...(current.teacher ? { teacher: { update: { name, phone, ...(gender !== undefined ? { gender } : {}) } } } : {}),
-        ...(current.parent ? { parent: { update: { name, phone1: phone } } } : {}),
+        ...(current.teacher ? { teacher: { update: { name, ...(phone !== undefined ? { phone } : {}), ...(gender !== undefined ? { gender } : {}) } } } : {}),
+        ...(current.parent ? { parent: { update: { name, ...(phone !== undefined ? { phone1: phone } : {}) } } } : {}),
       },
       omit: { phone: false },
-      include: { teacher: true, parent: true },
+      include: { teacher: true, parent: true, userPermissions: { select: { module: true, isAllowed: true } } },
     });
     serverCache.clear();
-    const safeUser = { ...user, phone: user.teacher?.phone ?? user.parent?.phone1 ?? user.phone };
+    const safeUser = { ...user, phone: user.teacher?.phone ?? user.parent?.phone1 ?? user.phone, photoUrl: user.photoUrl || user.teacher?.photo || undefined, allowedModules: allowedModulesForRole(user.role, user.userPermissions) };
     res.json({ message: "Profile updated successfully", data: safeUser, user: safeUser });
   } catch (err: any) {
+    console.error("[/me update]", { code: err?.code, type: err?.name });
     if (err?.code === "P2002") return res.status(409).json({ message: "Another account already uses this email" });
     res.status(500).json({ message: "Failed to update profile" });
   }
