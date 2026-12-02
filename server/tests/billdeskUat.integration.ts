@@ -1,0 +1,219 @@
+// Run against a disposable local PostgreSQL database with the schema applied.
+import assert from "node:assert/strict";
+import express from "express";
+import { AddressInfo } from "node:net";
+import db from "../prisma/client";
+import orders from "../routes/billdeskOrders";
+import webhook from "../routes/billdesk";
+import returns from "../routes/billdeskReturn";
+import { checkDueOrders } from "../lib/billdeskReconcile";
+import { gateway, seal, unseal } from "../lib/billdeskGateway";
+import { generateToken } from "../middleware/jwt";
+
+async function run() {
+  assert.equal(new URL(process.env.DATABASE_URL!).hostname, "127.0.0.1");
+  Object.assign(process.env, {
+    BILLDESK_UAT_ENABLED: "true",
+    BILLDESK_MERCHANT_ID: "IDPSTEST",
+    BILLDESK_CLIENT_ID: "test",
+    BILLDESK_ENCRYPTION_KEY_ID: "enc",
+    BILLDESK_ENCRYPTION_KEY: "e".repeat(32),
+    BILLDESK_SIGNING_KEY_ID: "sign",
+    BILLDESK_SIGNING_KEY: "s".repeat(32),
+  });
+  const app = express();
+  app.use("/webhook", webhook);
+  app.use("/return", returns);
+  app.use(express.json(), orders);
+  const server = app.listen(0, "127.0.0.1");
+  await new Promise((resolve) => server.once("listening", resolve));
+  const local = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  const realFetch = global.fetch;
+  let tx: any,
+    creates = 0,
+    refunds = 0,
+    gets = 0;
+  global.fetch = async (url, opts) => {
+    if (!String(url).startsWith(gateway)) return realFetch(url, opts);
+    const payload = await unseal(String(opts?.body));
+    const headers = new Headers(opts?.headers);
+    assert.match(headers.get("BD-Traceid")!, /^[a-zA-Z0-9]{10,35}$/);
+    assert.match(headers.get("BD-Timestamp")!, /^\d{14}$/);
+    if (String(url).endsWith("orders/create")) {
+      creates++;
+      tx = {
+        mercid: payload.mercid,
+        orderid: payload.orderid,
+        amount: payload.amount,
+        currency: "356",
+        objectid: "transaction",
+        auth_status: "0300",
+        transactionid: "TX" + creates,
+        transaction_date: payload.order_date,
+      };
+      return new Response(
+        await seal({
+          ...payload,
+          objectid: "order",
+          status: "ACTIVE",
+          bdorderid: "BD123",
+          links: [
+            {
+              method: "POST",
+              rel: "redirect",
+              parameters: {
+                mercid: payload.mercid,
+                bdorderid: "BD123",
+                rdata: "signed-token",
+              },
+            },
+          ],
+        }),
+      );
+    }
+    if (String(url).endsWith("refunds/create")) {
+      refunds++;
+      tx.refundInfo = [
+        { refund_amount: payload.refund_amount, refund_status: "0799" },
+      ];
+      return new Response(await seal({ objectid: "refund" }));
+    }
+    gets++;
+    assert.equal(payload.refund_details, "true");
+    return new Response(await seal(tx));
+  };
+  try {
+    const p = await db.user.create({
+      data: {
+        name: "Test",
+        email: "billdesk@example.invalid",
+        gender: "MALE",
+        role: "PARENT",
+        parent: { create: { name: "Test", phone1: "test" } },
+      },
+      include: { parent: true },
+    });
+    const c = await db.class.create({
+      data: { name: "Test", section: "Test" },
+    });
+    const st = await db.student.create({
+      data: {
+        name: "Test child",
+        gender: "FEMALE",
+        classId: c.id,
+        parents: { create: { parentId: p.parent!.id } },
+      },
+    });
+    const f = await db.fee.create({
+      data: {
+        studentId: st.id,
+        total: 100,
+        title: "Test",
+        academicYear: "test",
+      },
+    });
+    process.env.BILLDESK_UAT_PARENT_IDS = String(p.id);
+    const path = local + "/students/" + st.id + "/fees/" + f.id;
+    const headers = {
+      Authorization: "Bearer " + generateToken(p.id, "PARENT"),
+      "Content-Type": "application/json",
+    };
+    const order = (amount: string) =>
+      fetch(path, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ amount }),
+      });
+    process.env.BILLDESK_UAT_PARENT_IDS = "";
+    assert.equal((await order("10")).status, 503);
+    process.env.BILLDESK_UAT_PARENT_IDS = String(p.id);
+    assert.equal((await fetch(path.replace("/students/"+st.id, "/students/"+(st.id+1)),{headers})).status,404);
+    assert.equal((await order("101")).status, 400);
+    const attempts = await Promise.all([order("51.50"), order("51.50")]);
+    assert.deepEqual(attempts.map((r) => r.status).sort(), [201, 409]);
+    assert.equal(creates, 1);
+    const link = (await attempts.find((r) => r.status === 201)!.json())
+      .checkoutUrl;
+    const launch =
+      local + new URL(link).pathname.replace("/payments/billdesk", "");
+    assert.match(await (await fetch(launch)).text(), /name="merchantid"/);
+    assert.equal((await fetch(launch)).status, 410);
+    const notify = async () =>
+      fetch(local + "/webhook", {
+        method: "POST",
+        headers: { "Content-Type": "application/jose" },
+        body: await seal(tx),
+      });
+    assert.equal(
+      (
+        await fetch(local + "/webhook", {
+          method: "POST",
+          headers: { "Content-Type": "application/jose" },
+          body: "invalid",
+        })
+      ).status,
+      401,
+    );
+    tx.auth_status = "0002";
+    await db.billDeskUatOrder.update({where:{id:tx.orderid},data:{nextCheck:new Date(0)}});
+    await checkDueOrders();
+    assert.equal((await order("20")).status,409);
+    tx.auth_status = "0399";
+    tx.transaction_error_desc = "Bank declined test";
+    assert.equal((await notify()).status, 200);
+    await checkDueOrders();
+    assert.equal(
+      (await (await fetch(path, { headers })).json()).reason,
+      "Bank declined test",
+    );
+    assert.equal((await order("20")).status, 201);
+    assert.equal((await notify()).status, 200);
+    assert.equal((await notify()).status, 200);
+    await checkDueOrders();
+    assert.equal(
+      (await (await fetch(path, { headers })).json()).status,
+      "SUCCESS",
+    );
+    assert.equal((await order("20")).status, 409);
+    const old = await db.billDeskUatOrder.findFirstOrThrow({
+      where: { status: "FAILED" },
+    });
+    tx = {
+      ...tx,
+      orderid: old.id,
+      amount: old.amount.toFixed(2),
+      transactionid: "TX1",
+      auth_status: "0300",
+    };
+    const form = new URLSearchParams({ transaction_response: await seal(tx) });
+    assert.equal(
+      (await fetch(local + "/return", { method: "POST", body: form })).status,
+      200,
+    );
+    await checkDueOrders();
+    assert.equal(refunds, 1);
+    await db.billDeskUatOrder.update({
+      where: { id: old.id },
+      data: { nextCheck: new Date(0) },
+    });
+    await checkDueOrders();
+    assert.equal(
+      (await db.billDeskUatOrder.findUniqueOrThrow({ where: { id: old.id } }))
+        .status,
+      "REFUNDED",
+    );
+    assert.equal(await db.payment.count(), 0);
+    assert.ok(gets >= 4);
+    console.log(
+      "BillDesk UAT checkout, verification, deduplication, late success and refund drill passed.",
+    );
+  } finally {
+    global.fetch = realFetch;
+    server.close();
+    await db.$disconnect();
+  }
+}
+run().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

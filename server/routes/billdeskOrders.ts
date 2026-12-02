@@ -1,0 +1,280 @@
+import express from "express";
+import { createHmac, createHash, randomBytes } from "node:crypto";
+import { isIP } from "node:net";
+import { Prisma } from "../generated/prisma/client";
+import db from "../prisma/client";
+import { auth, AuthRequest } from "../middleware/auth";
+import {
+  apiOrigin,
+  gatewayRequest,
+  GatewayError,
+  hosted,
+  identifier,
+  istDate,
+  keys,
+  timestamp,
+} from "../lib/billdeskGateway";
+import { afterHour, isEnabled } from "../lib/billdeskReconcile";
+
+const router = express.Router();
+const digest = (v: string) => createHash("sha256").update(v).digest("hex");
+const launchToken = (id: string) =>
+  createHmac("sha256", keys().signing)
+    .update("checkout:" + id)
+    .digest("hex");
+const launchUrl = (id: string) =>
+  apiOrigin + "/payments/billdesk/checkout/" + launchToken(id);
+const escape = (s: string) =>
+  s.replace(
+    /[&<>"']/g,
+    (c) =>
+      ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[
+        c
+      ]!,
+  );
+
+router.get("/checkout/:token", async (req, res) => {
+  if (!isEnabled() || !/^[a-f0-9]{64}$/.test(req.params.token))
+    return res.sendStatus(404);
+  const where = {
+    checkoutHash: digest(req.params.token),
+    checkoutUntil: { gt: new Date() },
+    merchantId: keys().merchant,
+    status: "PENDING",
+  };
+  const row = await db.$transaction(async (tx) => {
+    const candidate = await tx.billDeskUatOrder.findFirst({
+      where,
+      select: { id: true, checkoutData: true },
+    });
+    if (!candidate) return null;
+    const claim = await tx.billDeskUatOrder.updateMany({
+      where: { ...where, id: candidate.id },
+      data: { checkoutHash: null, checkoutData: Prisma.DbNull },
+    });
+    return claim.count ? candidate : null;
+  });
+  if (!row)
+    return res
+      .status(410)
+      .send(
+        "This checkout link has expired or has already been opened. Return to School fees to check the payment.",
+      );
+  const fields = row.checkoutData as {
+    merchantid: string;
+    bdorderid: string;
+    rdata: string;
+  };
+  const nonce = randomBytes(16).toString("base64");
+  res.set({
+    "Cache-Control": "no-store",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": `default-src 'none'; script-src 'nonce-${nonce}'; form-action ${hosted}; frame-ancestors 'none'; base-uri 'none'`,
+  });
+  return res.type("html").send(
+    `<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>BillDesk test checkout</title><form method="post" action="${hosted}">${Object.entries(
+      fields,
+    )
+      .map(
+        ([k, v]) =>
+          `<input type="hidden" name="${escape(k)}" value="${escape(v)}">`,
+      )
+      .join(
+        "",
+      )}<button>Continue to BillDesk</button></form><script nonce="${nonce}">document.forms[0].submit()</script>`,
+  );
+});
+
+router.use(auth);
+const path = "/students/:studentId/fees/:feeId";
+router.use(path, async (req: AuthRequest, res, next) => {
+  const studentId = Number(req.params.studentId),
+    feeId = Number(req.params.feeId);
+  if (![studentId, feeId].every((n) => Number.isSafeInteger(n) && n > 0))
+    return res.sendStatus(400);
+  const parentUserId = Number(req.user.userId);
+  const testers = (process.env.BILLDESK_UAT_PARENT_IDS || "")
+    .split(",")
+    .map((s) => s.trim());
+  if (!isEnabled() || !testers.includes(String(parentUserId))) {
+    return res
+      .status(req.method === "GET" ? 200 : 503)
+      .json({
+        enabled: false,
+        message: "Online payment is awaiting school activation.",
+      });
+  }
+  if (req.user.role !== "PARENT") return res.sendStatus(403);
+  const fee = await db.fee.findFirst({
+    where: {
+      id: feeId,
+      studentId,
+      student: { parents: { some: { parent: { userId: parentUserId } } } },
+    },
+    include: { payments: { where: { status: "SUCCESS" } } },
+  });
+  if (!fee) return res.sendStatus(404);
+  res.locals.due = fee.payments.reduce(
+    (balance, p) => balance.minus(p.amount),
+    fee.total,
+  );
+  next();
+});
+router.get(path, async (req: AuthRequest, res) => {
+  const feeId = Number(req.params.feeId);
+  const row =
+    (await db.billDeskUatOrder.findFirst({
+      where: { reservedFeeId: feeId, merchantId: keys().merchant },
+    })) ??
+    (await db.billDeskUatOrder.findFirst({
+      where: { feeId: Number(req.params.feeId), merchantId: keys().merchant },
+      orderBy: { createdAt: "desc" },
+    }));
+  return res.json({
+    enabled: true,
+    status: row?.status,
+    reason: row?.reason,
+    amount: row?.amount,
+    checkoutUrl:
+      row?.checkoutHash &&
+      row.checkoutUntil &&
+      row.checkoutUntil > new Date() &&
+      row.parentUserId === Number(req.user.userId) &&
+      row.status === "PENDING"
+        ? launchUrl(row.id)
+        : undefined,
+  });
+});
+router.post(path, async (req: AuthRequest, res) => {
+  const amount = String(req.body?.amount ?? "");
+  if (!/^[1-9]\d{0,7}(\.\d{1,2})?$/.test(amount) || res.locals.due.lt(amount))
+    return res
+      .status(400)
+      .json({ message: "Enter an amount within the outstanding balance." });
+  const merchant = keys().merchant,
+    id = identifier(),
+    trace = identifier(),
+    now = new Date(),
+    time = timestamp(now);
+  const feeId = Number(req.params.feeId);
+  try {
+    await db.billDeskUatOrder.create({
+      data: {
+        id,
+        traceId: trace,
+        requestTime: time,
+        merchantId: merchant,
+        feeId,
+        reservedFeeId: feeId,
+        studentId: Number(req.params.studentId),
+        parentUserId: Number(req.user.userId),
+        amount,
+        nextCheck: afterHour(),
+      },
+    });
+  } catch (e: any) {
+    if (e.code === "P2002")
+      return res
+        .status(409)
+        .json({
+          message:
+            "A payment already exists. Check its status before trying again.",
+        });
+    throw e;
+  }
+  try {
+    const peer = req.socket.remoteAddress || "",
+      forwarded = req.get("x-real-ip") || "";
+    const ip = (
+      ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(peer) && isIP(forwarded)
+        ? forwarded
+        : peer
+    ).replace(/^::ffff:/, "");
+    const result = await gatewayRequest(
+      "orders/create",
+      {
+        mercid: merchant,
+        orderid: id,
+        amount: Number(amount).toFixed(2),
+        currency: "356",
+        ru: apiOrigin + "/payments/billdesk/return",
+        itemcode: "DIRECT",
+        order_date: istDate(now),
+        device: {
+          init_channel: req.body.channel === "app" ? "app" : "internet",
+          ip,
+          user_agent: (req.get("user-agent") || "IDPS Parent").slice(0,2048),
+          accept_header: (req.get("accept") || "application/json").slice(0,255),
+        },
+      },
+      trace,
+      time,
+    );
+    const link = result.links?.find(
+      (l: any) => l.rel === "redirect" && l.method === "POST",
+    );
+    const params = link?.parameters;
+    if (
+      result.objectid !== "order" ||
+      result.orderid !== id ||
+      result.mercid !== merchant ||
+      result.currency !== "356" ||
+      Number(result.amount) !== Number(amount) ||
+      result.status !== "ACTIVE" ||
+      !result.bdorderid ||
+      params?.bdorderid !== result.bdorderid ||
+      params.mercid !== merchant ||
+      typeof params.rdata !== "string" ||
+      !params.rdata
+    )
+      throw new Error("Order confirmation mismatch");
+    const deadline = link.valid_date ? Date.parse(link.valid_date) : Infinity;
+    await db.billDeskUatOrder.update({
+      where: { id },
+      data: {
+        checkoutHash: digest(launchToken(id)),
+        checkoutUntil: new Date(Math.min(now.getTime() + 10 * 60000, deadline)),
+        checkoutData: {
+          merchantid: merchant,
+          bdorderid: result.bdorderid,
+          rdata: params.rdata,
+        },
+      },
+    });
+    return res
+      .status(201)
+      .json({ status: "PENDING", checkoutUrl: launchUrl(id) });
+  } catch (err) {
+    if (
+      err instanceof GatewayError &&
+      [400,422].includes(err.status) && err.category === "api_validation_error"
+    ) {
+      await db.billDeskUatOrder.updateMany({
+        where: { id, status: "PENDING" },
+        data: {
+          status: "FAILED",
+          reservedFeeId: null,
+          nextCheck: null,
+          reason: "BillDesk rejected the order details.",
+        },
+      });
+      return res
+        .status(422)
+        .json({ message: "BillDesk rejected the order details." });
+    }
+    return res
+      .status(202)
+      .json({
+        status: "PENDING",
+        message: "Order confirmation is pending. Check back after 60 minutes.",
+      });
+  }
+});
+router.use(((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  console.warn("BillDesk UAT checkout unavailable", { method: req.method });
+  res
+    .status(503)
+    .json({ message: "BillDesk test checkout is temporarily unavailable." });
+}) as express.ErrorRequestHandler);
+export default router;

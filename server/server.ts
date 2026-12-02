@@ -1,4 +1,6 @@
 import backups from "./routes/backups";
+import billdeskOrders from "./routes/billdeskOrders";
+import {checkDueOrders} from "./lib/billdeskReconcile";
 import billdeskWebhook from "./routes/billdesk";
 import billdeskReturn from "./routes/billdeskReturn";
 import reportCards from "./routes/reportCards";
@@ -233,7 +235,9 @@ app.use("/student", StudentRouter);
 app.use("/teacher", TeacherRouter);
 app.use("/get", GetRouter);
 app.use("/notifications", NotificationsRouter);
+app.use("/payments/billdesk", billdeskOrders);
 app.use("/parent", ParentRouter);
+setInterval(() => { void checkDueOrders().catch(() => console.warn("BillDesk reconciliation unavailable")); }, 60_000).unref();
 app.use("/driver", DriverTripsRouter);
 app.use("/bus", BusesRouter);
 app.use("/permission", PermissionRouter);

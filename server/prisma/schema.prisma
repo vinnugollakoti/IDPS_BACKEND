@@ -519,6 +519,7 @@ model Fee {
   total        Decimal @db.Decimal(10, 2)
   academicYear String
 
+  billDeskUatOrders BillDeskUatOrder[]
   payments Payment[]
 
   createdAt DateTime @default(now())
@@ -592,15 +593,15 @@ model ExpenseReserve {
 
 model StudentFeedback {
   id         Int      @id @default(autoincrement())
-  studentId  Int
+  studentId  Int      @unique
   student    Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
   authorId   Int?
   author     User?    @relation(fields: [authorId], references: [id], onDelete: SetNull)
   authorName String
   message    String   @db.VarChar(2000)
   createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
 
-  @@index([studentId, id])
 }
 
 model Feedback {
@@ -801,4 +802,29 @@ model BillDeskWebhookEvent {
   receivedAt    DateTime @default(now())
 
   @@index([merchantId, orderId])
+}
+
+model BillDeskUatOrder {
+  id             String @id
+  traceId        String @unique
+  requestTime    String
+  feeId          Int
+  fee            Fee @relation(fields: [feeId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  reservedFeeId  Int? @unique
+  studentId      Int
+  parentUserId   Int
+  amount         Decimal @db.Decimal(10, 2)
+  merchantId     String
+  status         String @default("PENDING")
+  reason         String?
+  transactionId  String?
+  nextCheck      DateTime?
+  checkoutHash   String? @unique
+  checkoutUntil  DateTime?
+  checkoutData   Json?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  @@index([nextCheck])
+  @@index([feeId, createdAt])
 }

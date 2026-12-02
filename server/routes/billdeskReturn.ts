@@ -1,5 +1,8 @@
 import express from "express";
 
+import { unseal } from "../lib/billdeskGateway";
+import { notifyTransaction } from "../lib/billdeskReconcile";
+
 const router = express.Router();
 
 function paymentReturnPage(_req: express.Request, res: express.Response) {
@@ -23,6 +26,22 @@ function paymentReturnPage(_req: express.Request, res: express.Response) {
 }
 
 router.get("/", paymentReturnPage);
-router.post("/", paymentReturnPage);
+router.post(
+  "/",
+  express.urlencoded({ extended: false, limit: "64kb" }),
+  async (req, res) => {
+    if (typeof req.body?.transaction_response === "string") {
+      let event;
+      try {
+        event = await unseal(req.body.transaction_response);
+      } catch {
+        return res.sendStatus(400);
+      }
+      await notifyTransaction(event);
+    }
+    // An unsigned terminal_state=111 is a browser exit, never proof of failure.
+    paymentReturnPage(req, res);
+  },
+);
 
 export default router;

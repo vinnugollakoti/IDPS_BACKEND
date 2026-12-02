@@ -48,11 +48,11 @@ test('feedback and rosters follow live assignments and parent links', async () =
     for (const token of [staff,family]) {
       const roster = await call('/get/get-classes',token);assert.equal(roster.status,200);
       const row = (await roster.json()).data.find((cls:{id:number})=>cls.id===secondary.id);
-      assert.deepEqual(row.attendanceSessions[0].attendances.map((record:{studentId:number})=>record.studentId),[b.id]);
+      assert.equal(row.attendanceSessions,undefined);
     }
     const path = (id:number)=>'/student-feedback/'+id;
-    assert.equal((await call(path(a.id),staff,'A primary-teacher note')).status,201);
-    assert.equal((await call(path(b.id),staff,' A secondary-teacher note ')).status,201);
+    assert.equal((await call(path(a.id),staff,'A primary-teacher note')).status,200);
+    assert.equal((await call(path(b.id),staff,' A secondary-teacher note ')).status,200);
     assert.equal((await call(path(b.id),staff,'   ')).status,400);
     assert.equal((await call(path(b.id),staff,'z'.repeat(2001))).status,400);
     assert.equal((await call(path(c.id),staff,'A note')).status,403);
@@ -60,13 +60,14 @@ test('feedback and rosters follow live assignments and parent links', async () =
     assert.equal((await call(path(a.id),family)).status,403);
     const read = await call(path(b.id),family);assert.equal(read.status,200);
     const result=await read.json();assert.equal(result.data[0].message,'A secondary-teacher note');assert.equal(result.next,null);
-    await db.studentFeedback.createMany({data:Array.from({length:20},(_,i)=>({
-      studentId:b.id,authorId:teacher.id,authorName:teacher.name,message:'Note '+i
-    }))});
-    const firstPage = await (await call(path(b.id),family)).json();
-    assert.equal(firstPage.data.length,20);assert.equal(firstPage.next,firstPage.data[19].id);
-    const lastPage = await (await call(path(b.id)+'?before='+firstPage.next,family)).json();
-    assert.deepEqual(lastPage.data.map((n:{id:number})=>n.id),[result.data[0].id]);assert.equal(lastPage.next,null);
+    assert.equal((await call(path(b.id),staff,'Updated shared note')).status,200);
+    const updated = await (await call(path(b.id),family)).json();
+    assert.equal(updated.data.length,1);
+    assert.equal(updated.data[0].message,'Updated shared note');
+    assert.equal(updated.data[0].id,result.data[0].id);
+    const removed = await fetch('http://127.0.0.1:'+addr.port+path(b.id),{method:'DELETE',headers:{Authorization:'Bearer '+staff}});
+    assert.equal(removed.status,200);
+    assert.deepEqual((await (await call(path(b.id),family)).json()).data,[]);
     await db.classTeacher.delete({where:{classId_teacherId:{classId:secondary.id,teacherId:tid}}});
     await db.class.update({where:{id:primary.id},data:{teacherId:null}});
     assert.deepEqual(await ids('/get/get-classes'),[]);assert.deepEqual(await ids('/get/get-students'),[]);
