@@ -1,0 +1,119 @@
+import { randomBytes } from "node:crypto";
+import {
+  CompactEncrypt,
+  CompactSign,
+  compactDecrypt,
+  compactVerify,
+} from "jose";
+
+export const gateway = "https://uat1.billdesk.com/u2";
+export const hosted = gateway + "/web/v1_2/embeddedsdk";
+export const apiOrigin = "https://api.idpskovvur.com";
+export const identifier = () => randomBytes(16).toString("hex");
+export const istDate = (date: Date) =>
+  new Date(date.getTime() + 19800000).toISOString().slice(0, 19) + "+05:30";
+export const timestamp = (date: Date) =>
+  istDate(date).slice(0, 19).replace(/\D/g, "");
+
+export function keys() {
+  const e = process.env;
+  const signing = Buffer.from(e.BILLDESK_SIGNING_KEY || "");
+  const encryption = Buffer.from(e.BILLDESK_ENCRYPTION_KEY || "");
+  if (
+    !e.BILLDESK_MERCHANT_ID ||
+    !e.BILLDESK_CLIENT_ID ||
+    !e.BILLDESK_SIGNING_KEY_ID ||
+    !e.BILLDESK_ENCRYPTION_KEY_ID ||
+    signing.length < 32 ||
+    encryption.length !== 32 ||
+    signing.equals(encryption)
+  ) {
+    throw new Error("BillDesk credentials are incomplete");
+  }
+  return {
+    merchant: e.BILLDESK_MERCHANT_ID,
+    client: e.BILLDESK_CLIENT_ID,
+    signing,
+    encryption,
+    signingId: e.BILLDESK_SIGNING_KEY_ID,
+    encryptionId: e.BILLDESK_ENCRYPTION_KEY_ID,
+  };
+}
+
+export async function seal(data: object) {
+  const k = keys();
+  const encrypted = await new CompactEncrypt(Buffer.from(JSON.stringify(data)))
+    .setProtectedHeader({
+      alg: "dir",
+      enc: "A256GCM",
+      kid: k.encryptionId,
+      clientid: k.client,
+    })
+    .encrypt(k.encryption);
+  return new CompactSign(Buffer.from(encrypted))
+    .setProtectedHeader({ alg: "HS256", kid: k.signingId, clientid: k.client })
+    .sign(k.signing);
+}
+
+export async function unseal(compact: string) {
+  const k = keys();
+  const outer = await compactVerify(compact, k.signing, {
+    algorithms: ["HS256"],
+  });
+  if (
+    outer.protectedHeader.clientid !== k.client ||
+    outer.protectedHeader.kid !== k.signingId
+  )
+    throw new Error("Invalid signer");
+  const inner = await compactDecrypt(outer.payload, k.encryption, {
+    keyManagementAlgorithms: ["dir"],
+    contentEncryptionAlgorithms: ["A256GCM"],
+  });
+  if (
+    inner.protectedHeader.clientid !== k.client ||
+    inner.protectedHeader.kid !== k.encryptionId
+  )
+    throw new Error("Invalid recipient");
+  return JSON.parse(new TextDecoder().decode(inner.plaintext));
+}
+
+export async function gatewayRequest(
+  path: string,
+  payload: object,
+  trace = identifier(),
+  time = timestamp(new Date()),
+) {
+  const res = await fetch(gateway + "/payments/ve1_2/" + path, {
+    method: "POST",
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+    headers: {
+      "Content-Type": "application/jose",
+      Accept: "application/jose",
+      "BD-Traceid": trace,
+      "BD-Timestamp": time,
+    },
+    body: await seal(payload),
+  });
+  console.info("BillDesk UAT", { path, trace, time, status: res.status });
+  const body = await res.text();
+  // BillDesk can reject a request before it can produce a JOSE response.
+  // A plain error may reject an order, but can never confirm a payment.
+  const jsonRejection = [400,422].includes(res.status) &&
+    res.headers.get("content-type")?.includes("application/json");
+  const data = jsonRejection ? JSON.parse(body) : await unseal(body);
+  if (!res.ok || data.error_type)
+    throw new GatewayError(
+      res.status,
+      String(data.error_type || "gateway_error"),
+    );
+  return data;
+}
+export class GatewayError extends Error {
+  constructor(
+    readonly status: number,
+    readonly category: string,
+  ) {
+    super("BillDesk request was rejected");
+  }
+}

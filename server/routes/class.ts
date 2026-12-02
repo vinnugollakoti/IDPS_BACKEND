@@ -296,6 +296,45 @@ router.post("/release-exam", auth, async(req: AuthRequest, res: Response) => {
 });
 
 
+router.post("/save-student-marks", auth, async (req: AuthRequest, res: Response) => {
+    try {
+        if (!isStaffRole(req.user.role)) return res.status(403).json({ message: "Unauthorized request" });
+        const studentId = Number(req.body?.studentId);
+        const entries = req.body?.entries;
+        if (!Number.isSafeInteger(studentId) || studentId <= 0 || !Array.isArray(entries) || entries.length < 1 || entries.length > 30) {
+            return res.status(400).json({ message: "Select a student and at least one subject" });
+        }
+        const examIds = entries.map((entry: any) => Number(entry?.examId));
+        if (examIds.some((id: number) => !Number.isSafeInteger(id) || id <= 0) || new Set(examIds).size !== examIds.length) {
+            return res.status(400).json({ message: "Invalid or duplicate exam subjects" });
+        }
+        const exams = await prisma.exam.findMany({ where: { id: { in: examIds } }, select: { id: true, classId: true, totalMarks: true } });
+        if (exams.length !== entries.length || new Set(exams.map((exam) => exam.classId)).size !== 1) {
+            return res.status(400).json({ message: "Subjects must belong to the same class" });
+        }
+        const classId = exams[0].classId;
+        if (!(await canManageClass(req.user, classId))) return res.status(403).json({ message: "Class is not assigned to you" });
+        if (!await prisma.student.findFirst({ where: { id: studentId, classId }, select: { id: true } })) {
+            return res.status(400).json({ message: "Student is not enrolled in the exam class" });
+        }
+        const examById = new Map(exams.map((exam) => [exam.id, exam]));
+        const marks = entries.map((entry: any) => Number(entry?.marks));
+        if (entries.some((entry: any, index: number) => entry?.marks === '' || entry?.marks === null || entry?.marks === undefined || !Number.isFinite(marks[index]) || marks[index] < 0 || marks[index] > examById.get(examIds[index])!.totalMarks)) {
+            return res.status(400).json({ message: "Marks must be within each subject's maximum" });
+        }
+        const saved = await prisma.$transaction(entries.map((entry: any, index: number) => prisma.mark.upsert({
+            where: { examId_studentId: { examId: examIds[index], studentId } },
+            update: { marks: marks[index] },
+            create: { examId: examIds[index], studentId, marks: marks[index] },
+        })));
+        serverCache.clear();
+        return res.json({ message: "Student marks saved", data: saved });
+    } catch (error: any) {
+        console.error("[save-student-marks]", { code: error?.code, type: error?.name });
+        return res.status(500).json({ message: "Could not save student marks" });
+    }
+});
+
 router.post("/create-marks", auth, async(req: AuthRequest, res: Response) => {
     try { 
         if (!isStaffRole(req.user.role)) {

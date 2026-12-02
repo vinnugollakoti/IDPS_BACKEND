@@ -2048,15 +2048,8 @@ unique(teacherId, attendanceDate)
 | GET | `/get/get-subjects` | Yes | `PRINCIPAL`, `RECEPTIONIST`, `TEACHER`, `PARENT` |
 | GET | `/get/get-fees` | Yes | `PRINCIPAL`, `RECEPTIONIST`, `TEACHER`, `PARENT` |
 
-### BillDesk fee payment notifications
+### BillDesk UAT fee checkout
 
-BillDesk confirmed the Transaction URL is the merchant page where the customer initiates payment. Use the deployed parent PWA origin plus `/payments/start`, which opens School fees after parent sign-in. The parent chooses a fee and reviews the amount there. Provide `https://idps-backend.onrender.com/payments/billdesk/webhook` for server notifications. The separate `/payments/billdesk/return` route is the browser destination after checkout (Create Order parameter `ru`).
+Both parent clients use authenticated GET (status) and POST (create with a decimal `amount`) at `/payments/billdesk/students/:studentId/fees/:feeId`. The PWA payment start path is `/payments/start`. The webhook is `https://api.idpskovvur.com/payments/billdesk/webhook`. The browser returns to `https://api.idpskovvur.com/payments/billdesk/return`. Checkout is gated by merchant configuration and the test parent allowlist. Simulation results are stored separately from fee receipts.
 
-The webhook responds with HTTP 503 until BillDesk issues the merchant credentials and they are configured on the server. This is expected during onboarding. A valid BillDesk delivery must be tested in UAT after configuration. A plain curl request with `invalid` as its body cannot produce HTTP 200.
-
-Merchant onboarding S2S URL: `https://idps-backend.onrender.com/payments/billdesk/webhook` (HTTPS POST).
-The implemented profile accepts raw compact JOSE with Content-Type `application/jose`: outer HS256 signature, inner direct A256GCM encryption, protected clientid and kid on both envelopes. Confirm this exact webhook wire format and key identifiers with BillDesk in UAT before enabling traffic. A browser return URL is configured separately.
-
-Deploy the webhook inbox migration and updated server. Set the six BILLDESK variables listed in server/.env.example through the host secret manager. Supply the provider-issued raw symmetric key strings. Use separate deployments, databases and credentials for UAT and production.
-
-For INR transaction events the server commits a minimal event record before replying HTTP 200. Repeated notifications are idempotent. Monitor non-200 responses, inbox backlog and unexpected transaction statuses. No fee settlement worker or checkout flow is enabled in this phase. Before taking real payments, match each transaction to a server-created fee order, verify its merchant, currency and exact amount, reconcile uncertain states with BillDesk, and atomically post a single payment and receipt.
+[UAT setup and reconciliation](server/BILLDESK_UAT.md)
