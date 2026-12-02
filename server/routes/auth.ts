@@ -5,6 +5,7 @@ import { randomInt } from "node:crypto";
 import prisma from "../prisma/client";
 import { AuthRequest, auth } from "../middleware/auth";
 import { MailDeliveryError, sendMOtpail } from "../mailer/mail";
+import { createParentDeviceSession } from "../lib/parentDeviceSession";
 import { generateToken } from "../middleware/jwt";
 import { authRateLimit } from "../middleware/authRateLimit";
 const router = express.Router();
@@ -130,6 +131,13 @@ router.post("/parent/email-otp/request", limitOtpRequests, async (req: Request, 
     }
 });
 
+router.post("/parent/logout", auth, async (_req, res) => {
+    if (res.locals.parentSessionHash) {
+        await prisma.parentDeviceSession.deleteMany({ where: { tokenHash: res.locals.parentSessionHash } });
+    }
+    return res.sendStatus(204);
+});
+
 router.post("/parent/email-otp/verify", authRateLimit({ action: "parent-email-otp-verify", windowMs: 10 * 60 * 1000, max: 10 }), async (req: Request, res: Response) => {
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const otp = typeof req.body?.otp === "string" ? req.body.otp.trim() : "";
@@ -149,7 +157,7 @@ router.post("/parent/email-otp/verify", authRateLimit({ action: "parent-email-ot
                 select: { id: true, name: true, email: true, role: true },
             });
             if (!reviewer) return res.status(503).json({ message: "Review account setup is incomplete" });
-            return res.json({ token: generateToken(reviewer.id, "PARENT"), user: reviewer });
+            return res.json({ token: req.body.persistentSession === true ? await createParentDeviceSession(reviewer.id) : generateToken(reviewer.id, "PARENT"), user: reviewer });
         }
         const user = await prisma.user.findFirst({
             where: { email, role: "PARENT", parent: { isNot: null } },
@@ -159,7 +167,7 @@ router.post("/parent/email-otp/verify", authRateLimit({ action: "parent-email-ot
         if (!user || !await consumeOtp(user.id, candidateHash)) {
             return res.status(400).json({ message: "The sign-in code is invalid or expired" });
         }
-        const token = generateToken(user.id, "PARENT");
+        const token = req.body.persistentSession === true ? await createParentDeviceSession(user.id) : generateToken(user.id, "PARENT");
         return res.json({ message: "Parent sign-in successful", token, user: { id: user.id, name: user.name, email: user.email, role: "PARENT" } });
     } catch (error) {
         console.error("Parent email OTP verification failed");

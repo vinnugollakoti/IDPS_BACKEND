@@ -192,6 +192,7 @@ model OtpRateLimit {
 }
 
 model User {
+  parentDeviceSessions ParentDeviceSession[]
   studentFeedback StudentFeedback[]
   otpRateLimits OtpRateLimit[]
   id        Int       @id @default(autoincrement())
@@ -827,4 +828,13 @@ model BillDeskUatOrder {
 
   @@index([nextCheck])
   @@index([feeId, createdAt])
+}
+
+model ParentDeviceSession {
+  tokenHash String   @id
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@index([userId])
 }
