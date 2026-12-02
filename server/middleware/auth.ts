@@ -1,5 +1,6 @@
 import { Request, Response, NextFunction } from "express";
 import { verifyToken } from "./jwt";
+import { sessionDigest } from "../lib/parentDeviceSession";
 import prisma from "../prisma/client";
 
 export interface AuthRequest extends Request<any, any, any, any> {
@@ -18,6 +19,21 @@ export async function auth(req: AuthRequest, res: Response, next: NextFunction) 
   const [scheme, token, ...extra] = header.trim().split(/\s+/);
   if (scheme !== "Bearer" || !token || extra.length > 0) {
     return res.status(401).json({ message: "Authorization header must use Bearer token format" });
+  }
+
+  if (/^pds_[a-f0-9]{64}$/.test(token)) {
+    const tokenHash = sessionDigest(token);
+    try {
+      const session = await prisma.parentDeviceSession.findUnique({
+        where: { tokenHash }, select: { userId: true, user: { select: { role: true } } },
+      });
+      if (session?.user.role !== "PARENT") return res.status(401).json({message: "Parent session has ended"});
+      req.user = { userId: session.userId, role: session.user.role };
+      res.locals.parentSessionHash = tokenHash;
+    } catch {
+      return res.status(503).json({message: "Unable to verify account access"});
+    }
+    return next();
   }
 
   try {
