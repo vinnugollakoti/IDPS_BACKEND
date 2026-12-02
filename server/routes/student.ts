@@ -1,3 +1,4 @@
+import { parsePaymentDate } from '../lib/paymentDate';
 import { assignedClasses } from "../lib/teacherClassScope";
 import express, {Request, Response} from "express";
 import prisma from "../prisma/client";
@@ -1392,16 +1393,7 @@ router.post("/create-payment", auth, async(req: AuthRequest, res: Response) => {
         const parsedFeeId = Number(targetFeeId);
         const normalizedMethod = String(method || "CASH").toUpperCase();
         const normalizedStatus = String(status || "SUCCESS").toUpperCase();
-        const rawDate = paymentDate || date;
-        let effectiveDate = new Date();
-        if (rawDate) {
-            const dateStr = String(rawDate).trim();
-            if (/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
-                effectiveDate = new Date(`${dateStr}T12:00:00.000Z`);
-            } else if (!Number.isNaN(Date.parse(dateStr))) {
-                effectiveDate = new Date(dateStr);
-            }
-        }
+        const effectiveDate = parsePaymentDate(paymentDate ?? date);
         if (!Number.isInteger(parsedFeeId) || parsedFeeId <= 0 || parsedAmount === null) {
             return res.status(400).json({ message: "A valid fee and a positive payment amount with at most 2 decimals are required." });
         }
