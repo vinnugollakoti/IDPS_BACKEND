@@ -8,6 +8,8 @@ import { logAudit } from "../utils/audit";
 import { serverCache } from "../utils/cache";
 import { matchStudentRecord } from "../utils/studentMatcher";
 const router = express.Router();
+import { enrolStudent } from "../lib/studentEnrolment";
+router.post("/enrol", auth, enrolStudent);
 
 
 type ImportParentInput = {
