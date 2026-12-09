@@ -246,7 +246,7 @@ export async function checkDueOrders() {
       }
       try {
         await reconcile(claimed[0]);
-      } catch {
+      } catch (error) {
         await db.billDeskUatOrder.updateMany({
           where: { id: row.id, updatedAt: claimed[0].updatedAt },
           data: {
@@ -256,6 +256,7 @@ export async function checkDueOrders() {
         });
         console.warn("BillDesk UAT reconciliation deferred", {
           orderId: row.id,
+          ...(error instanceof GatewayError?{gatewayStatus:error.status,gatewayCode:error.code,gatewayCategory:error.category}:{verificationError:error instanceof Error?error.message:"Unknown failure"}),
         });
       }
     }
@@ -307,7 +308,7 @@ export async function checkOrderNow(id: string, fromReturn = false) {
   if (!claimed) return;
   try {
     await reconcile(claimed);
-  } catch {
+  } catch (error) {
     await db.billDeskUatOrder.updateMany({
       where: { id, updatedAt: claimed.updatedAt },
       data: {
@@ -315,6 +316,6 @@ export async function checkOrderNow(id: string, fromReturn = false) {
         nextCheck: new Date(Date.now() + 60000),
       },
     });
-    console.warn("BillDesk status verification deferred", { orderId: id });
+    console.warn("BillDesk status verification deferred", { orderId: id, ...(error instanceof GatewayError?{gatewayStatus:error.status,gatewayCode:error.code,gatewayCategory:error.category}:{verificationError:error instanceof Error?error.message:"Unknown failure"}) });
   }
 }

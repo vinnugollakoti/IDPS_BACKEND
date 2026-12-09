@@ -56,7 +56,7 @@ export async function seal(data: object) {
     .sign(k.signing);
 }
 
-export async function unseal(compact: string) {
+export async function unseal(compact: string, allowSignedJson = false) {
   const k = keys();
   const outer = await compactVerify(compact, k.signing, {
     algorithms: ["HS256"],
@@ -66,6 +66,13 @@ export async function unseal(compact: string) {
     ![k.signingId,k.responseSigningId].includes(String(outer.protectedHeader.kid))
   )
     throw new Error("Invalid signer");
+  // Hosted checkout may return signed JSON. REST APIs retain encrypted-only decoding.
+  const verifiedPayload = new TextDecoder().decode(outer.payload);
+  if (allowSignedJson && verifiedPayload.trimStart().startsWith("{")) {
+    const event = JSON.parse(verifiedPayload);
+    if (event?.objectid !== "transaction") throw new Error("Invalid transaction response");
+    return event;
+  }
   const inner = await compactDecrypt(outer.payload, k.encryption, {
     keyManagementAlgorithms: ["dir"],
     contentEncryptionAlgorithms: ["A256GCM"],
@@ -109,6 +116,12 @@ export async function gatewayRequest(
       String(data.error_type || "gateway_error"),
       typeof data.error_code === "string" ? data.error_code : undefined,
     );
+  if(path === "transactions/get") {
+    console.info("BillDesk verified transaction",{
+      orderId:data.orderid,authStatus:data.auth_status,
+      errorCode:data.transaction_error_code,errorDescription:data.transaction_error_desc
+    });
+  }
   return data;
 }
 export class GatewayError extends Error {

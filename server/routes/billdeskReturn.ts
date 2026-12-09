@@ -17,7 +17,7 @@ router.all(
     let event;
     if (typeof req.body?.transaction_response === "string") {
       try {
-        event = await unseal(req.body.transaction_response);
+        event = await unseal(req.body.transaction_response, true);
       } catch {
         return res.sendStatus(400);
       }

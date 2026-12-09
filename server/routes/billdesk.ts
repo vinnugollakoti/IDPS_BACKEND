@@ -6,12 +6,15 @@ import prisma from "../prisma/client";
 
 const router = express.Router();
 const joseType = "application/jose";
-const text = express.text({ type: joseType, limit: "64kb", inflate: false });
+const text = express.text({ type: [joseType,"text/plain"], limit: "64kb", inflate: false });
+const form = express.urlencoded({extended:false,limit:"64kb",inflate:false});
+const json = express.json({limit:"64kb",inflate:false});
 const reference = (value: unknown): value is string =>
   typeof value === "string" && /^[!-~]{1,128}$/.test(value);
 
-router.post("/", text, async (req, res) => {
-  if (!req.is(joseType)) return res.sendStatus(415);
+router.post("/", text, form, json, async (req, res) => {
+  const payload = typeof req.body === "string" ? req.body : req.body?.transaction_response;
+  if(typeof payload !== "string" || !payload) return res.sendStatus(415);
   let merchantId;
   try {
     merchantId = keys().merchant;
@@ -20,7 +23,7 @@ router.post("/", text, async (req, res) => {
   }
   let event;
   try {
-    event = await unseal(req.body);
+    event = await unseal(payload, true);
   } catch {
     return res.sendStatus(401);
   }
