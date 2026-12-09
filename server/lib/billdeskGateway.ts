@@ -36,6 +36,7 @@ export function keys() {
     signing,
     encryption,
     signingId: e.BILLDESK_SIGNING_KEY_ID,
+    responseSigningId: e.BILLDESK_RESPONSE_SIGNING_KEY_ID || e.BILLDESK_SIGNING_KEY_ID,
     encryptionId: e.BILLDESK_ENCRYPTION_KEY_ID,
   };
 }
@@ -62,7 +63,7 @@ export async function unseal(compact: string) {
   });
   if (
     outer.protectedHeader.clientid !== k.client ||
-    outer.protectedHeader.kid !== k.signingId
+    ![k.signingId,k.responseSigningId].includes(String(outer.protectedHeader.kid))
   )
     throw new Error("Invalid signer");
   const inner = await compactDecrypt(outer.payload, k.encryption, {
@@ -106,6 +107,7 @@ export async function gatewayRequest(
     throw new GatewayError(
       res.status,
       String(data.error_type || "gateway_error"),
+      typeof data.error_code === "string" ? data.error_code : undefined,
     );
   return data;
 }
@@ -113,6 +115,7 @@ export class GatewayError extends Error {
   constructor(
     readonly status: number,
     readonly category: string,
+    readonly code?: string,
   ) {
     super("BillDesk request was rejected");
   }

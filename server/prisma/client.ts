@@ -28,6 +28,6 @@ pool.on("error", (err) => {
 });
 
 const adapter = new PrismaPg(pool);
-const prisma = new PrismaClient({ adapter, omit: { user: { otp: true, otpExpiry: true, phone: true } } });
+const prisma = new PrismaClient({ adapter, omit: { user: { otp: true, otpExpiry: true, phone: true, googleSubject: true } } });
 
 export default prisma;

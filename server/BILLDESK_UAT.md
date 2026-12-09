@@ -34,3 +34,20 @@ Monitor status, reason and next inquiry time in `BillDeskUatOrder`. Investigate 
 - [Retrieve Transaction](https://docs.billdesk.io/reference/post-payments-v1_2-transactions-get)
 - [Create Refund](https://docs.billdesk.io/reference/createrefund)
 - [Error handling](https://docs.billdesk.io/reference/handling-errors)
+
+
+## Merchant configuration received on 9 December 2026
+
+Local backend configuration now uses merchant `BDUATK1045` and client `bduatk1045sj`. The request signing and encryption key IDs use the issued key ID. The verified BillDesk response uses signing key ID `HMAC`, configured through `BILLDESK_RESPONSE_SIGNING_KEY_ID`. The signature is still verified with the merchant signing secret before payload decryption.
+
+UAT is enabled locally only for parent user ID `252`, registered as `vinnu.learn@gmail.com`. Both parent clients open the hosted test bank flow. Pending orders refresh their stored server status every five seconds while the app is active. Simulator-only checkout controls have been removed.
+
+A direct request from the development machine received a cryptographically verified HTTP 401 with code `GNAUE0006`, indicating an unauthorized source IP. Confirm the AWS instance's actual outbound IPv4 with `curl -4fsS https://checkip.amazonaws.com`, run on the instance, and have BillDesk allowlist that address.
+
+Deploy the updated backend code and securely copy the BILLDESK settings from the local backend environment into the instance's environment. Include the response signing key ID and UAT parent allowlist. Restart the PM2 process with its updated environment. The local environment file is excluded from Git.
+
+On the AWS instance, from the backend server directory, run `./node_modules/.bin/tsx scripts/check-billdesk-uat.ts`. This creates a ₹1 UAT order and verifies its response without changing a student's fees. It does not complete bank authorization.
+
+After the check passes, sign in as the test parent, open School fees, choose an outstanding fee and an amount, then select Open BillDesk test checkout. Choose Net Banking, Test Bank, and the desired result. Return to School fees to view the verified status. Confirm webhook delivery and retrieval on the deployed API before recording certification as complete.
+
+The merchant secrets are stored only in the backend environment. UAT results stay in `BillDeskUatOrder`. Activation of real fee settlement and receipts requires a production merchant rollout.
