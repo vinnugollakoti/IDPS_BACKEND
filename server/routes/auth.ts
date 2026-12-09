@@ -8,8 +8,11 @@ import { MailDeliveryError, sendMOtpail } from "../mailer/mail";
 import { createParentDeviceSession } from "../lib/parentDeviceSession";
 import { generateToken } from "../middleware/jwt";
 import { authRateLimit } from "../middleware/authRateLimit";
+import { googleLogin, legacyOtpEnabled } from "../lib/googleLogin";
+import { issuePlayReviewSession, playReviewProfile } from "../middleware/playReview";
 const router = express.Router();
 const limitOtpRequests = authRateLimit({ action: "otp-request", windowMs: 15 * 60_000, max: 3 });
+router.post("/google", googleLogin);
 const parentReviewEmail = "play-parent@review.invalid";
 const otpDigest = (scope: "parent" | "general", email: string, otp: string) =>
     createHmac("sha256", process.env.JWT_SECRET!).update(JSON.stringify([scope, email, otp])).digest("hex");
@@ -54,33 +57,24 @@ const verifyReviewerPassword = async (password: string, stored: string) => {
     return timingSafeEqual(expected, actual);
 };
 
-// Dedicated reusable Play reviewer login. Credentials stay on the server and
-// never ship inside the Android/PWA bundle. Configure both values in Render:
-// PLAY_REVIEW_EMAIL and PLAY_REVIEW_PASSWORD_HASH (salt:hex scrypt hash).
+// Dedicated synthetic reviewer workspace. Configure on the backend only:
+// PLAY_REVIEW_EMAIL and PLAY_REVIEW_DEMO_PASSWORD_HASH (salt:hex scrypt hash).
 router.post("/play-review-login", authRateLimit({ action: "review-login", windowMs: 15 * 60 * 1000, max: 10 }), async (req: Request, res: Response) => {
     try {
         const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
         const password = typeof req.body?.password === "string" ? req.body.password : "";
         const configuredEmail = process.env.PLAY_REVIEW_EMAIL?.trim().toLowerCase();
-        const configuredHash = process.env.PLAY_REVIEW_PASSWORD_HASH;
-        if (!configuredEmail || !configuredHash || email !== configuredEmail || !await verifyReviewerPassword(password, configuredHash)) {
+        const configuredHash = process.env.PLAY_REVIEW_DEMO_PASSWORD_HASH;
+        if (!configuredEmail || !configuredHash || email !== configuredEmail || !password || password.length > 256 || !await verifyReviewerPassword(password, configuredHash)) {
             return res.status(401).json({ message: "Invalid review credentials" });
         }
-        const user = await prisma.user.findUnique({ where: { email: configuredEmail }, include: { teacher: true, parent: true, userPermissions: { select: { module: true, isAllowed: true } } } });
-        if (!user || user.role !== "CHAIRMAN") return res.status(403).json({ message: "Review account is not configured correctly" });
-        const token = generateToken(user.id, user.role);
-        // Keep the Play review account away from live fee data even if its
-        // permission rows are recreated or missing during a deployment.
-        const allowedModules = user.userPermissions.length
-            ? user.userPermissions.filter((item) => item.isAllowed && item.module !== "fees").map((item) => item.module)
-            : ["students", "circulars", "exams", "classes", "attendance", "timetable", "notifications", "permission", "homework", "whatsapp", "spending", "complaints", "downloads", "profile"];
-        return res.json({ message: "Review login successful", token, user: { ...user, photoUrl: user.photoUrl || user.teacher?.photo || undefined, allowedModules } });
+        return res.json({ message: "Review login successful", token: issuePlayReviewSession(), user: playReviewProfile() });
     } catch {
         return res.status(401).json({ message: "Invalid review credentials" });
     }
 });
 
-router.post("/login", limitOtpRequests, async( req: Request, res: Response) => {
+router.post("/login", legacyOtpEnabled, limitOtpRequests, async( req: Request, res: Response) => {
     try {
 
         const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
@@ -114,7 +108,7 @@ router.post("/login", limitOtpRequests, async( req: Request, res: Response) => {
     }
 })
 
-router.post("/parent/email-otp/request", limitOtpRequests, async (req: Request, res: Response) => {
+router.post("/parent/email-otp/request", legacyOtpEnabled, limitOtpRequests, async (req: Request, res: Response) => {
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ message: "Enter a valid email address" });
     if (email === parentReviewEmail) {
@@ -138,7 +132,7 @@ router.post("/parent/logout", auth, async (_req, res) => {
     return res.sendStatus(204);
 });
 
-router.post("/parent/email-otp/verify", authRateLimit({ action: "parent-email-otp-verify", windowMs: 10 * 60 * 1000, max: 10 }), async (req: Request, res: Response) => {
+router.post("/parent/email-otp/verify", legacyOtpEnabled, authRateLimit({ action: "parent-email-otp-verify", windowMs: 10 * 60 * 1000, max: 10 }), async (req: Request, res: Response) => {
     const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
     const otp = typeof req.body?.otp === "string" ? req.body.otp.trim() : "";
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(otp)) {
@@ -175,7 +169,7 @@ router.post("/parent/email-otp/verify", authRateLimit({ action: "parent-email-ot
     }
 });
 
-router.post("/otp-verify", authRateLimit({ action: "otp-verify", windowMs: 10 * 60 * 1000, max: 10 }), async(req: Request, res: Response) => {
+router.post("/otp-verify", legacyOtpEnabled, authRateLimit({ action: "otp-verify", windowMs: 10 * 60 * 1000, max: 10 }), async(req: Request, res: Response) => {
     try {
         const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
         const otp = typeof req.body?.otp === "string" ? req.body.otp.trim() : "";

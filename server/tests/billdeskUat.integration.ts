@@ -1,4 +1,5 @@
 // Run against a disposable local PostgreSQL database with the schema applied.
+import {CompactSign,compactVerify} from "jose";
 import assert from "node:assert/strict";
 import express from "express";
 import { AddressInfo } from "node:net";
@@ -19,6 +20,7 @@ async function run() {
     BILLDESK_ENCRYPTION_KEY_ID: "enc",
     BILLDESK_ENCRYPTION_KEY: "e".repeat(32),
     BILLDESK_SIGNING_KEY_ID: "sign",
+    BILLDESK_RESPONSE_SIGNING_KEY_ID: "HMAC",
     BILLDESK_SIGNING_KEY: "s".repeat(32),
   });
   const app = express();
@@ -29,10 +31,15 @@ async function run() {
   await new Promise((resolve) => server.once("listening", resolve));
   const local = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
   const realFetch = global.fetch;
+  let rejectOrder = false;
   let tx: any,
     creates = 0,
     refunds = 0,
     gets = 0;
+  async function providerSeal(data: object) {
+    const original = await compactVerify(await seal(data),Buffer.from("s".repeat(32)));
+    return new CompactSign(original.payload).setProtectedHeader({alg:"HS256",kid:"HMAC",clientid:"test"}).sign(Buffer.from("s".repeat(32)));
+  }
   global.fetch = async (url, opts) => {
     if (!String(url).startsWith(gateway)) return realFetch(url, opts);
     const payload = await unseal(String(opts?.body));
@@ -40,6 +47,7 @@ async function run() {
     assert.match(headers.get("BD-Traceid")!, /^[a-zA-Z0-9]{10,35}$/);
     assert.match(headers.get("BD-Timestamp")!, /^\d{14}$/);
     if (String(url).endsWith("orders/create")) {
+      if (rejectOrder) return new Response(await providerSeal({error_type:"authentication_error",error_code:"GNAUE0006"}),{status:401});
       creates++;
       tx = {
         mercid: payload.mercid,
@@ -52,7 +60,7 @@ async function run() {
         transaction_date: payload.order_date,
       };
       return new Response(
-        await seal({
+        await providerSeal({
           ...payload,
           objectid: "order",
           status: "ACTIVE",
@@ -76,11 +84,11 @@ async function run() {
       tx.refundInfo = [
         { refund_amount: payload.refund_amount, refund_status: "0799" },
       ];
-      return new Response(await seal({ objectid: "refund" }));
+      return new Response(await providerSeal({ objectid: "refund" }));
     }
     gets++;
     assert.equal(payload.refund_details, "true");
-    return new Response(await seal(tx));
+    return new Response(await providerSeal(tx));
   };
   try {
     const p = await db.user.create({
@@ -129,6 +137,11 @@ async function run() {
     process.env.BILLDESK_UAT_PARENT_IDS = String(p.id);
     assert.equal((await fetch(path.replace("/students/"+st.id, "/students/"+(st.id+1)),{headers})).status,404);
     assert.equal((await order("101")).status, 400);
+    rejectOrder=true;
+    assert.equal((await order("10")).status,503);
+    assert.equal(await db.billDeskUatOrder.count({where:{reservedFeeId:f.id}}),0);
+    await db.billDeskUatOrder.deleteMany({where:{feeId:f.id}});
+    rejectOrder=false;
     const attempts = await Promise.all([order("51.50"), order("51.50")]);
     assert.deepEqual(attempts.map((r) => r.status).sort(), [201, 409]);
     assert.equal(creates, 1);

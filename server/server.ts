@@ -10,6 +10,7 @@ import cors from "cors";
 import helmet from "helmet";
 import dotenv from "dotenv";
 import AuthRouter from "./routes/auth"
+import { playReviewOnly } from "./middleware/playReview";
 import ClassRouter from "./routes/class"
 import StudentRouter from "./routes/student"
 import TeacherRouter from "./routes/teacher"
@@ -40,6 +41,7 @@ app.use((_req, res, next) => {
     next();
 });
 app.use(cors());
+app.use(playReviewOnly);
 app.use("/payments/billdesk/webhook", billdeskWebhook);
 app.use("/payments/billdesk/return", billdeskReturn);
 app.use(express.json({ limit: "5mb" }));

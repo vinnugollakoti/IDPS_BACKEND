@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from "express";
 import { verifyToken } from "./jwt";
 import { sessionDigest } from "../lib/parentDeviceSession";
 import prisma from "../prisma/client";
+import { isReservedPlayReviewEmail } from "./playReview";
 
 export interface AuthRequest extends Request<any, any, any, any> {
   headers: any;
@@ -43,11 +44,11 @@ export async function auth(req: AuthRequest, res: Response, next: NextFunction) 
     }
     let account;
     try {
-      account = await prisma.user.findUnique({ where: { id: Number(decoded.userId) }, select: { role: true } });
+      account = await prisma.user.findUnique({ where: { id: Number(decoded.userId) }, select: { role: true, email: true } });
     } catch {
       return res.status(503).json({ message: "Unable to verify account access" });
     }
-    if (!account || account.role !== decoded.role) {
+    if (!account || isReservedPlayReviewEmail(account.email) || account.role !== decoded.role) {
       return res.status(401).json({ message: "Account access changed. Please sign in again." });
     }
     req.user = { ...decoded, role: account.role };

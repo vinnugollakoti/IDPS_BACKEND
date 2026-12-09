@@ -247,20 +247,24 @@ router.post(path, async (req: AuthRequest, res) => {
   } catch (err) {
     if (
       err instanceof GatewayError &&
-      [400,422].includes(err.status) && err.category === "api_validation_error"
+      (([400,422].includes(err.status) && err.category === "api_validation_error") ||
+       ([401,403].includes(err.status) && err.category === "authentication_error"))
     ) {
+      const configurationError = err.category === "authentication_error";
+      console.warn("BillDesk order rejected", {orderId:id,trace,status:err.status,code:err.code});
+
       await db.billDeskUatOrder.updateMany({
         where: { id, status: "PENDING" },
         data: {
           status: "FAILED",
           reservedFeeId: null,
           nextCheck: null,
-          reason: "BillDesk rejected the order details.",
+          reason: configurationError ? "School payment service configuration needs attention." : "BillDesk rejected the order details.",
         },
       });
       return res
-        .status(422)
-        .json({ message: "BillDesk rejected the order details." });
+        .status(configurationError ? 503 : 422)
+        .json({ message: configurationError ? "School payment service configuration needs attention. Please try again after the school enables checkout." : "BillDesk rejected the order details." });
     }
     return res
       .status(202)
