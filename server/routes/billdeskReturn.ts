@@ -1,47 +1,84 @@
 import express from "express";
-
-import { unseal } from "../lib/billdeskGateway";
-import { notifyTransaction } from "../lib/billdeskReconcile";
+import { randomBytes } from "node:crypto";
+import { unseal, keys } from "../lib/billdeskGateway";
+import { notifyTransaction, checkOrderNow } from "../lib/billdeskReconcile";
+import { readReturnState, appReturnUrl } from "../lib/billdeskReturnState";
+import db from "../prisma/client";
 
 const router = express.Router();
-
-function paymentReturnPage(_req: express.Request, res: express.Response) {
-  res.setHeader("Cache-Control", "no-store");
-  res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.status(200).send(`<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Payment verification | IDPS Kovvur</title>
-  <style>
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f5f8f5; color: #173526; font-family: system-ui, sans-serif; }
-    main { max-width: 440px; margin: 20px; padding: 32px; background: white; border: 1px solid #dfe8e0; border-radius: 18px; text-align: center; }
-    h1 { font-size: 23px; }
-    p { line-height: 1.6; }
-  </style>
-</head>
-<body><main><h1>Payment is being verified</h1><p>Return to the parent app and refresh School fees to see the confirmed payment status.</p></main></body>
-</html>`);
-}
-
-router.get("/", paymentReturnPage);
-router.post(
+router.use((_req, res, next) => {
+  res.set({ "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" });
+  next();
+});
+router.all(
   "/",
   express.urlencoded({ extended: false, limit: "64kb" }),
   async (req, res) => {
+    let event;
     if (typeof req.body?.transaction_response === "string") {
-      let event;
       try {
         event = await unseal(req.body.transaction_response);
       } catch {
         return res.sendStatus(400);
       }
+      if (event.mercid !== keys().merchant) return res.sendStatus(400);
       await notifyTransaction(event);
     }
-    // An unsigned terminal_state=111 is a browser exit, never proof of failure.
-    paymentReturnPage(req, res);
+    const state = readReturnState(req.query.state);
+    if (req.query.state && !state) return res.sendStatus(400);
+    const orderId = state?.orderId || event?.orderid || req.body?.orderid;
+    const order =
+      typeof orderId === "string"
+        ? await db.billDeskUatOrder.findUnique({ where: { id: orderId } })
+        : null;
+    if (!order || order.merchantId !== keys().merchant)
+      return res.status(400).send("Payment reference could not be verified.");
+    if (
+      state &&
+      (state.studentId !== order.studentId || state.feeId !== order.feeId)
+    )
+      return res.sendStatus(400);
+    if (event && event.orderid !== order.id) return res.sendStatus(400);
+    const closed =
+      String(req.body?.terminal_state ?? req.query.terminal_state) === "111";
+    if (closed && !event) {
+      await db.billDeskUatOrder.updateMany({
+        where: { id: order.id, status: "PENDING" },
+        data: {
+          status: "CANCEL_REQUESTED",
+          nextCheck: new Date(),
+          checkoutHash: null,
+          reason: "Checkout closed. Verifying the bank response.",
+        },
+      });
+    }
+    await checkOrderNow(order.id, true);
+    const destination = state || {
+      orderId: order.id,
+      studentId: order.studentId,
+      feeId: order.feeId,
+      channel: "web" as const,
+    };
+    const url = appReturnUrl(destination);
+    if (destination.channel !== "app") return res.redirect(303, url);
+    const nonce = randomBytes(16).toString("base64");
+    res.set(
+      "Content-Security-Policy",
+      "default-src 'none'; script-src 'nonce-" +
+        nonce +
+        "'; base-uri 'none'; frame-ancestors 'none'",
+    );
+    return res
+      .type("html")
+      .send(
+        '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Returning to school fees</title><p>Returning to school fees…</p><a href="' +
+          url +
+          '">Return to app</a><script nonce="' +
+          nonce +
+          '">window.location.replace(' +
+          JSON.stringify(url) +
+          ");</script>",
+      );
   },
 );
-
 export default router;

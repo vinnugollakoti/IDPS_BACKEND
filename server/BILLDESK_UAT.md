@@ -51,3 +51,16 @@ On the AWS instance, from the backend server directory, run `./node_modules/.bin
 After the check passes, sign in as the test parent, open School fees, choose an outstanding fee and an amount, then select Open BillDesk test checkout. Choose Net Banking, Test Bank, and the desired result. Return to School fees to view the verified status. Confirm webhook delivery and retrieval on the deployed API before recording certification as complete.
 
 The merchant secrets are stored only in the backend environment. UAT results stay in `BillDeskUatOrder`. Activation of real fee settlement and receipts requires a production merchant rollout.
+
+
+## Automatic return and cancellation
+
+New orders bind their order ID, child ID, fee ID and client type into an HMAC-protected return URL. The backend verifies returned transaction signatures, immediately retrieves status and redirects web payments to https://parent.idpskovvur.com/payments/start. The child and selected fee are restored after parent authorization. Script-opened PWA checkout windows notify the original app over a same-origin BroadcastChannel and close. A same-window redirect is used if popups are blocked.
+
+Android uses expo-web-browser and the registered idpsparent scheme. Build a new Android binary after installing this update. The callback returns to idpsparent://payments/return after backend processing. The browser session then closes and payment status refreshes in the app. Cold-start returns restore the linked child and fee screen.
+
+The checkout bridge automatically submits its form with a nonce-authorized script. It contains no intermediate Continue button.
+
+A gateway terminal_state=111 or an authenticated Cancel checkout request records CANCEL_REQUESTED and initiates a retrieve request. A verified decline releases the fee immediately. A verified 404 response for a closed checkout records CANCELLED and releases the reservation. A bank-pending result continues to block duplicate payment attempts, with a clear closed-checkout message and automatic status refresh. Browser closure alone triggers status verification. Released orders remain eligible for late-success reconciliation and refund.
+
+Deploy the backend and PWA updates together and install a new Android build. Migration 20261209130000_billdesk_verification_lease serializes scheduled and interactive gateway queries across backend processes. The schema migration has been applied to the configured database, along with the previously pending additive Google identity migration.

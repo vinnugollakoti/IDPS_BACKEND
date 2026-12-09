@@ -1,5 +1,10 @@
 // Run against a disposable local PostgreSQL database with the schema applied.
-import {CompactSign,compactVerify} from "jose";
+import { CompactSign, compactVerify } from "jose";
+import {
+  returnUrl,
+  readReturnState,
+  appReturnUrl,
+} from "../lib/billdeskReturnState";
 import assert from "node:assert/strict";
 import express from "express";
 import { AddressInfo } from "node:net";
@@ -31,14 +36,21 @@ async function run() {
   await new Promise((resolve) => server.once("listening", resolve));
   const local = "http://127.0.0.1:" + (server.address() as AddressInfo).port;
   const realFetch = global.fetch;
+  let issuedReturn = "";
+  let missingTransaction = false;
   let rejectOrder = false;
   let tx: any,
     creates = 0,
     refunds = 0,
     gets = 0;
   async function providerSeal(data: object) {
-    const original = await compactVerify(await seal(data),Buffer.from("s".repeat(32)));
-    return new CompactSign(original.payload).setProtectedHeader({alg:"HS256",kid:"HMAC",clientid:"test"}).sign(Buffer.from("s".repeat(32)));
+    const original = await compactVerify(
+      await seal(data),
+      Buffer.from("s".repeat(32)),
+    );
+    return new CompactSign(original.payload)
+      .setProtectedHeader({ alg: "HS256", kid: "HMAC", clientid: "test" })
+      .sign(Buffer.from("s".repeat(32)));
   }
   global.fetch = async (url, opts) => {
     if (!String(url).startsWith(gateway)) return realFetch(url, opts);
@@ -47,7 +59,15 @@ async function run() {
     assert.match(headers.get("BD-Traceid")!, /^[a-zA-Z0-9]{10,35}$/);
     assert.match(headers.get("BD-Timestamp")!, /^\d{14}$/);
     if (String(url).endsWith("orders/create")) {
-      if (rejectOrder) return new Response(await providerSeal({error_type:"authentication_error",error_code:"GNAUE0006"}),{status:401});
+      if (rejectOrder)
+        return new Response(
+          await providerSeal({
+            error_type: "authentication_error",
+            error_code: "GNAUE0006",
+          }),
+          { status: 401 },
+        );
+      issuedReturn = payload.ru;
       creates++;
       tx = {
         mercid: payload.mercid,
@@ -86,6 +106,14 @@ async function run() {
       ];
       return new Response(await providerSeal({ objectid: "refund" }));
     }
+    if (missingTransaction)
+      return new Response(
+        await providerSeal({
+          error_type: "inaccessable_resource_error",
+          error_code: "NOT_FOUND",
+        }),
+        { status: 404 },
+      );
     gets++;
     assert.equal(payload.refund_details, "true");
     return new Response(await providerSeal(tx));
@@ -135,13 +163,24 @@ async function run() {
     process.env.BILLDESK_UAT_PARENT_IDS = "";
     assert.equal((await order("10")).status, 503);
     process.env.BILLDESK_UAT_PARENT_IDS = String(p.id);
-    assert.equal((await fetch(path.replace("/students/"+st.id, "/students/"+(st.id+1)),{headers})).status,404);
+    assert.equal(
+      (
+        await fetch(
+          path.replace("/students/" + st.id, "/students/" + (st.id + 1)),
+          { headers },
+        )
+      ).status,
+      404,
+    );
     assert.equal((await order("101")).status, 400);
-    rejectOrder=true;
-    assert.equal((await order("10")).status,503);
-    assert.equal(await db.billDeskUatOrder.count({where:{reservedFeeId:f.id}}),0);
-    await db.billDeskUatOrder.deleteMany({where:{feeId:f.id}});
-    rejectOrder=false;
+    rejectOrder = true;
+    assert.equal((await order("10")).status, 503);
+    assert.equal(
+      await db.billDeskUatOrder.count({ where: { reservedFeeId: f.id } }),
+      0,
+    );
+    await db.billDeskUatOrder.deleteMany({ where: { feeId: f.id } });
+    rejectOrder = false;
     const attempts = await Promise.all([order("51.50"), order("51.50")]);
     assert.deepEqual(attempts.map((r) => r.status).sort(), [201, 409]);
     assert.equal(creates, 1);
@@ -151,6 +190,8 @@ async function run() {
       local + new URL(link).pathname.replace("/payments/billdesk", "");
     assert.match(await (await fetch(launch)).text(), /name="merchantid"/);
     assert.equal((await fetch(launch)).status, 410);
+    const popup=readReturnState(new URL(returnUrl({orderId:tx.orderid,studentId:st.id,feeId:f.id,channel:"popup"})).searchParams.get("state"))!;
+    assert.equal(new URL(appReturnUrl(popup)).searchParams.get("checkoutPopup"),"1");
     const notify = async () =>
       fetch(local + "/webhook", {
         method: "POST",
@@ -168,9 +209,12 @@ async function run() {
       401,
     );
     tx.auth_status = "0002";
-    await db.billDeskUatOrder.update({where:{id:tx.orderid},data:{nextCheck:new Date(0)}});
+    await db.billDeskUatOrder.update({
+      where: { id: tx.orderid },
+      data: { nextCheck: new Date(0) },
+    });
     await checkDueOrders();
-    assert.equal((await order("20")).status,409);
+    assert.equal((await order("20")).status, 409);
     tx.auth_status = "0399";
     tx.transaction_error_desc = "Bank declined test";
     assert.equal((await notify()).status, 200);
@@ -200,8 +244,14 @@ async function run() {
     };
     const form = new URLSearchParams({ transaction_response: await seal(tx) });
     assert.equal(
-      (await fetch(local + "/return", { method: "POST", body: form })).status,
-      200,
+      (
+        await fetch(local + "/return", {
+          method: "POST",
+          body: form,
+          redirect: "manual",
+        })
+      ).status,
+      303,
     );
     await checkDueOrders();
     assert.equal(refunds, 1);
@@ -215,6 +265,81 @@ async function run() {
         .status,
       "REFUNDED",
     );
+
+    const otherFee = await db.fee.create({
+      data: {
+        studentId: st.id,
+        total: 100,
+        title: "Cancellation test",
+        academicYear: "cancel-test",
+      },
+    });
+    const otherPath = local + "/students/" + st.id + "/fees/" + otherFee.id;
+    const start = () =>
+      fetch(otherPath, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ amount: "10" }),
+      });
+    assert.equal((await start()).status, 201);
+    const returnState = new URL(issuedReturn).searchParams.get("state")!;
+    assert.equal(readReturnState(returnState)?.feeId, otherFee.id);
+    assert.equal(readReturnState(returnState + "x"), null);
+    assert.equal(
+      new URL(appReturnUrl(readReturnState(returnState)!)).origin,
+      "https://parent.idpskovvur.com",
+    );
+    missingTransaction = true;
+    const closed = await fetch(local + "/return?state=" + returnState, {
+      method: "POST",
+      redirect: "manual",
+      body: new URLSearchParams({ terminal_state: "111", orderid: tx.orderid }),
+    });
+    assert.equal(closed.status, 303);
+    assert.match(
+      closed.headers.get("location")!,
+      /parent.idpskovvur.com.*studentId=.*feeId=/,
+    );
+    assert.equal(
+      (
+        await db.billDeskUatOrder.findUniqueOrThrow({
+          where: { id: tx.orderid },
+        })
+      ).status,
+      "CANCELLED",
+    );
+    assert.equal((await start()).status, 201);
+    // A provider pending result protects against duplicate attempts even after closing checkout.
+    missingTransaction = false;
+    tx.auth_status = "0002";
+    await fetch(
+      local +
+        "/return?state=" +
+        new URL(issuedReturn).searchParams.get("state"),
+      {
+        method: "POST",
+        redirect: "manual",
+        body: new URLSearchParams({ terminal_state: "111" }),
+      },
+    );
+    assert.equal((await start()).status, 409);
+    // Native callback returns to the registered scheme after processing the signed result.
+    tx.auth_status = "0399";
+    const nativeState = new URL(
+      returnUrl({
+        orderId: tx.orderid,
+        studentId: st.id,
+        feeId: otherFee.id,
+        channel: "app",
+      }),
+    ).searchParams.get("state");
+    const native = await fetch(local + "/return?state=" + nativeState, {
+      method: "POST",
+      body: new URLSearchParams({
+        transaction_response: await providerSeal(tx),
+      }),
+    });
+    assert.match(await native.text(), /idpsparent:\/\/payments\/return/);
     assert.equal(await db.payment.count(), 0);
     assert.ok(gets >= 4);
     console.log(
