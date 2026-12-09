@@ -52,6 +52,8 @@ async function run() {
       .setProtectedHeader({ alg: "HS256", kid: "HMAC", clientid: "test" })
       .sign(Buffer.from("s".repeat(32)));
   }
+  const signedTransaction = (data: object) => new CompactSign(Buffer.from(JSON.stringify(data)))
+    .setProtectedHeader({alg:"HS256",kid:"HMAC",clientid:"test"}).sign(Buffer.from("s".repeat(32)));
   global.fetch = async (url, opts) => {
     if (!String(url).startsWith(gateway)) return realFetch(url, opts);
     const payload = await unseal(String(opts?.body));
@@ -208,6 +210,12 @@ async function run() {
       ).status,
       401,
     );
+    const signedJson=await signedTransaction(tx);
+    await assert.rejects(()=>unseal(signedJson));
+    assert.equal((await unseal(signedJson,true)).orderid,tx.orderid);
+    assert.equal((await fetch(local+"/webhook",{method:"POST",body:new URLSearchParams({transaction_response:signedJson})})).status,200);
+    assert.equal((await fetch(local+"/webhook",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(tx)})).status,415);
+    assert.equal((await fetch(local+"/webhook",{method:"POST",body:new URLSearchParams({transaction_response:signedJson.slice(0,-5)+"AAAAA"})})).status,401);
     tx.auth_status = "0002";
     await db.billDeskUatOrder.update({
       where: { id: tx.orderid },
@@ -336,7 +344,7 @@ async function run() {
     const native = await fetch(local + "/return?state=" + nativeState, {
       method: "POST",
       body: new URLSearchParams({
-        transaction_response: await providerSeal(tx),
+        transaction_response: await signedTransaction(tx),
       }),
     });
     assert.match(await native.text(), /idpsparent:\/\/payments\/return/);

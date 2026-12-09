@@ -64,3 +64,14 @@ The checkout bridge automatically submits its form with a nonce-authorized scrip
 A gateway terminal_state=111 or an authenticated Cancel checkout request records CANCEL_REQUESTED and initiates a retrieve request. A verified decline releases the fee immediately. A verified 404 response for a closed checkout records CANCELLED and releases the reservation. A bank-pending result continues to block duplicate payment attempts, with a clear closed-checkout message and automatic status refresh. Browser closure alone triggers status verification. Released orders remain eligible for late-success reconciliation and refund.
 
 Deploy the backend and PWA updates together and install a new Android build. Migration 20261209130000_billdesk_verification_lease serializes scheduled and interactive gateway queries across backend processes. The schema migration has been applied to the configured database, along with the previously pending additive Google identity migration.
+
+
+## Test Bank failure investigation
+
+The deployed status endpoint was checked using a temporary parent device session, which was revoked after the diagnostic. UAT was enabled for the configured parent. Three recent attempts remained pending and the notification inbox contained no events.
+
+BillDesk documents both signed JSON transaction responses and signed encrypted responses for hosted checkout. Browser returns and the webhook now accept either format after verifying HS256, the merchant client ID and the configured signing key ID. REST API responses remain encrypted-only. The webhook also accepts a signed transaction_response in form or JSON envelopes, plus raw JOSE. Unsigned transaction objects are rejected.
+
+Run the read-only inspection command on the allowlisted AWS instance to obtain the actual bank status and error description. Use scripts/inspect-billdesk-uat.ts followed by the merchant order ID. It prints only transaction references, amounts, status and error information. It does not create a payment or change fee records.
+
+Do not classify a pending result as a decline. The current response from the developer machine remains HTTP 401 GNAUE0006 because its outbound IP is not allowlisted. SSH to the AWS instance timed out during this investigation.
