@@ -1,3 +1,4 @@
+import { returnUrl } from "../lib/billdeskReturnState";
 import express from "express";
 import { createHmac, createHash, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
@@ -14,7 +15,7 @@ import {
   keys,
   timestamp,
 } from "../lib/billdeskGateway";
-import { afterHour, isEnabled } from "../lib/billdeskReconcile";
+import { afterHour, isEnabled, checkOrderNow } from "../lib/billdeskReconcile";
 
 const router = express.Router();
 const digest = (v: string) => createHash("sha256").update(v).digest("hex");
@@ -81,7 +82,7 @@ router.get("/checkout/:token", async (req, res) => {
       )
       .join(
         "",
-      )}<button>Continue to BillDesk</button></form><script nonce="${nonce}">document.forms[0].submit()</script>`,
+      )}<noscript>Enable JavaScript to open secure checkout.</noscript></form><script nonce="${nonce}">HTMLFormElement.prototype.submit.call(document.forms[0])</script>`,
   );
 });
 
@@ -97,12 +98,10 @@ router.use(path, async (req: AuthRequest, res, next) => {
     .split(",")
     .map((s) => s.trim());
   if (!isEnabled() || !testers.includes(String(parentUserId))) {
-    return res
-      .status(req.method === "GET" ? 200 : 503)
-      .json({
-        enabled: false,
-        message: "Online payment is awaiting school activation.",
-      });
+    return res.status(req.method === "GET" ? 200 : 503).json({
+      enabled: false,
+      message: "Online payment is awaiting school activation.",
+    });
   }
   if (req.user.role !== "PARENT") return res.sendStatus(403);
   const fee = await db.fee.findFirst({
@@ -146,6 +145,30 @@ router.get(path, async (req: AuthRequest, res) => {
   });
 });
 router.post(path, async (req: AuthRequest, res) => {
+  if (["refresh", "cancel"].includes(req.body?.action)) {
+    const order = await db.billDeskUatOrder.findFirst({
+      where: {
+        feeId: Number(req.params.feeId),
+        merchantId: keys().merchant,
+        status: { in: ["PENDING", "CANCEL_REQUESTED"] },
+      },
+      orderBy: { createdAt: "desc" },
+    });
+    if (order) {
+      if (req.body.action === "cancel")
+        await db.billDeskUatOrder.updateMany({
+          where: { id: order.id, status: "PENDING" },
+          data: {
+            status: "CANCEL_REQUESTED",
+            nextCheck: new Date(),
+            checkoutHash: null,
+            reason: "Checkout closed. Verifying the bank response.",
+          },
+        });
+      await checkOrderNow(order.id, req.body.action === "cancel");
+    }
+    return res.json({ refreshed: true });
+  }
   const amount = String(req.body?.amount ?? "");
   if (!/^[1-9]\d{0,7}(\.\d{1,2})?$/.test(amount) || res.locals.due.lt(amount))
     return res
@@ -174,12 +197,10 @@ router.post(path, async (req: AuthRequest, res) => {
     });
   } catch (e: any) {
     if (e.code === "P2002")
-      return res
-        .status(409)
-        .json({
-          message:
-            "A payment already exists. Check its status before trying again.",
-        });
+      return res.status(409).json({
+        message:
+          "A payment already exists. Check its status before trying again.",
+      });
     throw e;
   }
   try {
@@ -197,14 +218,22 @@ router.post(path, async (req: AuthRequest, res) => {
         orderid: id,
         amount: Number(amount).toFixed(2),
         currency: "356",
-        ru: apiOrigin + "/payments/billdesk/return",
+        ru: returnUrl({
+          orderId: id,
+          studentId: Number(req.params.studentId),
+          feeId,
+          channel: req.body.channel === "app" ? "app" : req.body.channel === "popup" ? "popup" : "web",
+        }),
         itemcode: "DIRECT",
         order_date: istDate(now),
         device: {
           init_channel: req.body.channel === "app" ? "app" : "internet",
           ip,
-          user_agent: (req.get("user-agent") || "IDPS Parent").slice(0,2048),
-          accept_header: (req.get("accept") || "application/json").slice(0,255),
+          user_agent: (req.get("user-agent") || "IDPS Parent").slice(0, 2048),
+          accept_header: (req.get("accept") || "application/json").slice(
+            0,
+            255,
+          ),
         },
       },
       trace,
@@ -247,11 +276,18 @@ router.post(path, async (req: AuthRequest, res) => {
   } catch (err) {
     if (
       err instanceof GatewayError &&
-      (([400,422].includes(err.status) && err.category === "api_validation_error") ||
-       ([401,403].includes(err.status) && err.category === "authentication_error"))
+      (([400, 422].includes(err.status) &&
+        err.category === "api_validation_error") ||
+        ([401, 403].includes(err.status) &&
+          err.category === "authentication_error"))
     ) {
       const configurationError = err.category === "authentication_error";
-      console.warn("BillDesk order rejected", {orderId:id,trace,status:err.status,code:err.code});
+      console.warn("BillDesk order rejected", {
+        orderId: id,
+        trace,
+        status: err.status,
+        code: err.code,
+      });
 
       await db.billDeskUatOrder.updateMany({
         where: { id, status: "PENDING" },
@@ -259,19 +295,23 @@ router.post(path, async (req: AuthRequest, res) => {
           status: "FAILED",
           reservedFeeId: null,
           nextCheck: null,
-          reason: configurationError ? "School payment service configuration needs attention." : "BillDesk rejected the order details.",
+          reason: configurationError
+            ? "School payment service configuration needs attention."
+            : "BillDesk rejected the order details.",
         },
       });
       return res
         .status(configurationError ? 503 : 422)
-        .json({ message: configurationError ? "School payment service configuration needs attention. Please try again after the school enables checkout." : "BillDesk rejected the order details." });
+        .json({
+          message: configurationError
+            ? "School payment service configuration needs attention. Please try again after the school enables checkout."
+            : "BillDesk rejected the order details.",
+        });
     }
-    return res
-      .status(202)
-      .json({
-        status: "PENDING",
-        message: "Order confirmation is pending. Check back after 60 minutes.",
-      });
+    return res.status(202).json({
+      status: "PENDING",
+      message: "Order confirmation is pending. Check back after 60 minutes.",
+    });
   }
 });
 router.use(((err, req, res, next) => {

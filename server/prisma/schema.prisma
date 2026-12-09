@@ -807,6 +807,7 @@ model BillDeskWebhookEvent {
 }
 
 model BillDeskUatOrder {
+  verificationLeaseUntil DateTime?
   id             String @id
   traceId        String @unique
   requestTime    String
