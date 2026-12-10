@@ -239,6 +239,7 @@ async function run() {
       (await (await fetch(path, { headers })).json()).status,
       "SUCCESS",
     );
+    assert.equal((await order("20")).status, 201);
     assert.equal((await order("20")).status, 409);
     const old = await db.billDeskUatOrder.findFirstOrThrow({
       where: { status: "FAILED" },
