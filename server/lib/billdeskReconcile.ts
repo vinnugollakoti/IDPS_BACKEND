@@ -165,6 +165,7 @@ async function reconcile(order: BillDeskUatOrder) {
   if (accept) {
     await update({
       status: "SUCCESS",
+      reservedFeeId: null,
       transactionId: txn.transactionid,
       nextCheck: null,
       reason: null,

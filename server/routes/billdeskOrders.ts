@@ -181,6 +181,8 @@ router.post(path, async (req: AuthRequest, res) => {
     time = timestamp(now);
   const feeId = Number(req.params.feeId);
   try {
+    // Successful UAT attempts from earlier releases may still hold this reservation.
+    await db.billDeskUatOrder.updateMany({where: {reservedFeeId: feeId, merchantId: merchant, status: "SUCCESS"}, data: {reservedFeeId: null}});
     await db.billDeskUatOrder.create({
       data: {
         id,
