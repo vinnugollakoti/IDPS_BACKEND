@@ -1,6 +1,6 @@
 import express, { Response } from "express";
 import prisma from "../prisma/client";
-import { AuthRequest, auth, isStaffRole } from "../middleware/auth";
+import { AuthRequest, auth, isSchoolAdministratorRole, isStaffRole } from "../middleware/auth";
 import { assignedTeacherClassIds as classIdsForTeacher } from "../lib/teacherClassScope";
 import { resolveAuthUserId } from "../lib/authIdentity";
 import { logAudit } from "../utils/audit";
@@ -78,6 +78,60 @@ router.post("/batch-sync", auth, async (req: AuthRequest, res: Response) => {
   } catch (error: any) {
     console.error("[Student Attendance Sync]", error?.message);
     res.status(500).json({ message: "Failed to sync student attendance", error: error?.message });
+  }
+});
+
+router.put("/manual/:studentId", auth, async (req: AuthRequest, res: Response) => {
+  if (!isSchoolAdministratorRole(req.user?.role)) {
+    return res.status(403).json({ message: "Only authorized school office staff can mark attendance here." });
+  }
+  const studentId = Number(req.params.studentId);
+  const { action, date: dateKey } = req.body ?? {};
+  if (!Number.isSafeInteger(studentId) || studentId <= 0 || !["PRESENT", "PM_ABSENT", "PM_PRESENT"].includes(action)) {
+    return res.status(400).json({ message: "Select a valid student and attendance action." });
+  }
+  const date = dayStart();
+  const today = date.toISOString().slice(0, 10);
+  if (dateKey !== today) return res.status(400).json({ message: "Only today's school attendance can be marked here." });
+
+  try {
+    const result = await prisma.$transaction(async tx => {
+      const student = await tx.student.findUnique({ where: { id: studentId }, select: { id: true, name: true, classId: true } });
+      if (!student) return { error: "student" as const };
+      const where = { classId_date: { classId: student.classId, date } };
+      if (action === "PRESENT") {
+        const session = await tx.attendanceSession.upsert({
+          where, update: {}, create: { classId: student.classId, date, createdAt: date }, select: { id: true },
+        });
+        const attendance = await tx.attendance.upsert({
+          where: { sessionId_studentId: { sessionId: session.id, studentId } },
+          create: { sessionId: session.id, studentId, status: "PRESENT" },
+          // A repeat present mark must never undo an existing afternoon absence.
+          update: { status: "PRESENT" }, select: { status: true, afternoonStatus: true },
+        });
+        return { student, morningStatus: attendance.status, afternoonStatus: attendance.afternoonStatus ?? attendance.status };
+      }
+      const session = await tx.attendanceSession.findUnique({ where, select: { id: true } });
+      if (!session) return { error: "morning" as const };
+      const afternoonStatus = action === "PM_ABSENT" ? "ABSENT" as const : "PRESENT" as const;
+      const { count } = await tx.attendance.updateMany({
+        where: { sessionId: session.id, studentId, status: "PRESENT" }, data: { afternoonStatus },
+      });
+      if (!count) return { error: "morning" as const };
+      return { student, morningStatus: "PRESENT" as const, afternoonStatus };
+    }, { isolationLevel: "Serializable" });
+    if (result.error === "student") return res.status(404).json({ message: "Student not found." });
+    if (result.error === "morning") return res.status(409).json({ message: "Mark this student present before changing their afternoon attendance." });
+    await logAudit({ req, action: "MANUAL_STUDENT_ATTENDANCE", tag: "ATTENDANCE", entityType: "Student", entityId: studentId,
+      details: `Manual attendance for ${result.student.name} on ${today}: ${action}. Morning: ${result.morningStatus}; afternoon: ${result.afternoonStatus}.` });
+    return res.json({ data: { studentId, date: today, recorded: true, present: result.morningStatus === "PRESENT",
+      morningStatus: result.morningStatus, afternoonStatus: result.afternoonStatus } });
+  } catch (error: any) {
+    if (["P2034", "P2002"].includes(error?.code)) {
+      return res.status(409).json({ message: "Attendance changed at the same time. Refresh and try again." });
+    }
+    console.error("[manual student attendance]", { code: error?.code, type: error?.name });
+    return res.status(500).json({ message: "Could not update attendance." });
   }
 });
 

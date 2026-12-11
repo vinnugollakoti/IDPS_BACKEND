@@ -3,7 +3,7 @@ import { randomBytes, createHash } from "node:crypto";
 import { auth, AuthRequest, isExecutiveRole } from "../middleware/auth";
 import prisma from "../prisma/client";
 import {archive,BackupStorageError,freeBytes,history,removeFile,store} from "../lib/backup/store";
-import {start} from "../lib/backup/run";
+import {backupSpaceError,BackupSetupError,config,start} from "../lib/backup/run";
 
 const router=express.Router();
 router.use((_req, res, next) => {
@@ -36,17 +36,17 @@ async function permitted(id:number) {
 router.post("/file",async(req:Request,res:Response)=>{
   const key=digest(typeof req.body?.ticket==="string"?req.body.ticket:"");
   const ticket=tickets.get(key);tickets.delete(key);
-  if(!ticket || ticket.expires<=Date.now() || !(await permitted(ticket.actor)))return res.sendStatus(403);
+  if(!ticket || ticket.expires<=Date.now() || !(await permitted(ticket.actor)))return res.status(403).json({message:"Download authorization expired or was denied. Return to the backup dashboard and try again."});
   const job=history(ticket.job);
-  if(!job || job.status!=="ready")return res.sendStatus(410);
-  if(transfers.has(job.id))return res.sendStatus(409);
+  if(!job || job.status!=="ready")return res.status(410).json({message:"This backup is no longer available to download."});
+  if(transfers.has(job.id))return res.status(409).json({message:"A download for this backup is already in progress."});
   const {db}=store();
   const attempt=db.prepare("INSERT INTO downloads(jobId,actor,startedAt,status) VALUES(?,?,?,'sending')").run(job.id,ticket.actor,new Date().toISOString()).lastInsertRowid;
   transfers.add(job.id);
   res.download(archive(job.id),"idps-"+job.startedAt.slice(0,10)+"-"+job.id+".dump.age",err=>{
     transfers.delete(job.id);
     db.prepare("UPDATE downloads SET status=?,finishedAt=? WHERE id=?").run(err?"interrupted":"sent",new Date().toISOString(),attempt);
-    if(err && !res.headersSent)res.sendStatus(503);
+    if(err && !res.headersSent)res.status(503).json({message:"Could not read the backup archive from the server disk."});
     else if(err)res.destroy();
   });
 });
@@ -59,14 +59,24 @@ router.use(auth,async(req:AuthRequest,res,next)=>{
 router.get("/",(_req,res)=>{
   expireLocalCopies();
   const {db}=store();
-  res.json({freeBytes:freeBytes(),jobs:db.prepare("SELECT * FROM jobs ORDER BY startedAt DESC LIMIT 200").all(),
+  const available=freeBytes();
+  let startupError=backupSpaceError(available);
+  try { config(); }
+  catch(error) {
+    if (!(error instanceof BackupSetupError)) throw error;
+    startupError=error.message;
+  }
+  res.json({freeBytes:available,startupError,jobs:db.prepare("SELECT * FROM jobs ORDER BY startedAt DESC LIMIT 200").all(),
     downloads:db.prepare("SELECT * FROM downloads ORDER BY id DESC LIMIT 200").all()});
 });
 router.post("/",(req:AuthRequest,res)=>{
   const target=req.body?.target;
-  if(target!=="local" && target!=="server")return res.sendStatus(400);
+  if(target!=="local" && target!=="server")return res.status(400).json({message:"Choose a valid backup destination."});
   try {expireLocalCopies();return res.status(202).json({id:start(target,Number(req.user.userId))});}
-  catch(e:any){return res.status(409).json({message:e.code?"Backup disk unavailable. Check the persistent mount.":e.message});}
+  catch(error){
+    if (error instanceof BackupSetupError) return res.status(409).json({message:error.message});
+    throw error;
+  }
 });
 router.delete("/:id",(req:AuthRequest,res)=>{
   const job=history(req.params.id);

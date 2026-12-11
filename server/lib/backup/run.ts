@@ -1,7 +1,7 @@
 import {openSnapshot} from "./coverage";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { accessSync, constants, createWriteStream, statSync } from "node:fs";
 import { open, rename } from "node:fs/promises";
 import path from "node:path";
 import { Transform } from "node:stream";
@@ -9,23 +9,61 @@ import { pipeline } from "node:stream/promises";
 import { archive, freeBytes, removeFile, store } from "./store";
 
 const reserve = 1024**3;
+export class BackupSetupError extends Error {}
+
 export function config() {
   const recipient=process.env.BACKUP_AGE_RECIPIENT || "";
   const connection=process.env.BACKUP_DATABASE_URL;
-  if (!/^age1[a-z0-9]{58}$/.test(recipient) || !connection) throw new Error("Configure the backup database connection and age public recipient.");
-  const url=new URL(connection);
-  if (!["postgres:","postgresql:"].includes(url.protocol) || url.port==="6543") throw new Error("Backups require a direct or session PostgreSQL connection.");
-  const env:NodeJS.ProcessEnv={PATH:process.env.PATH,PGHOST:url.hostname,PGPORT:url.port||"5432",PGDATABASE:decodeURIComponent(url.pathname.slice(1)),PGUSER:decodeURIComponent(url.username),PGPASSWORD:decodeURIComponent(url.password),PGCONNECT_TIMEOUT:"15",PGAPPNAME:"idps-backup",PGSSLMODE:"verify-full"};
-  if (process.env.BACKUP_SSL_ROOT_CERT) env.PGSSLROOTCERT=process.env.BACKUP_SSL_ROOT_CERT;
-  if (url.hostname==="127.0.0.1" && process.env.NODE_ENV!=="production") env.PGSSLMODE="disable";
+  if (!/^age1[a-z0-9]{58}$/.test(recipient)) throw new BackupSetupError("Configure BACKUP_AGE_RECIPIENT with the school’s public age recipient.");
+  if (!connection) throw new BackupSetupError("Set BACKUP_DATABASE_URL to the direct or session PostgreSQL connection.");
+  let url: URL;
+  let database: string, user: string, password: string;
+  try {
+    url=new URL(connection);
+    database=decodeURIComponent(url.pathname.slice(1));
+    user=decodeURIComponent(url.username);
+    password=decodeURIComponent(url.password);
+    if (!url.hostname || !database || !user) throw new Error();
+  } catch {
+    throw new BackupSetupError("BACKUP_DATABASE_URL is not a valid PostgreSQL connection URL.");
+  }
+  if (!["postgres:","postgresql:"].includes(url.protocol) || url.port==="6543") throw new BackupSetupError("Backups require a direct or session PostgreSQL connection, not a transaction pooler.");
+  // URL wraps literal IPv6 addresses in brackets; the native and JS clients expect the raw host.
+  const host=url.hostname.replace(/^\[|\]$/g, "");
+  const env:NodeJS.ProcessEnv={PATH:process.env.PATH,PGHOST:host,PGPORT:url.port||"5432",PGDATABASE:database,PGUSER:user,PGPASSWORD:password,PGCONNECT_TIMEOUT:"15",PGAPPNAME:"idps-backup",PGSSLMODE:"verify-full"};
+  if (process.env.BACKUP_SSL_ROOT_CERT) {
+    try {
+      if (!statSync(process.env.BACKUP_SSL_ROOT_CERT).isFile()) throw new Error();
+      accessSync(process.env.BACKUP_SSL_ROOT_CERT, constants.R_OK);
+    } catch {
+      throw new BackupSetupError("The backend cannot read the CA file configured in BACKUP_SSL_ROOT_CERT.");
+    }
+    env.PGSSLROOTCERT=process.env.BACKUP_SSL_ROOT_CERT;
+  }
+  if (host==="127.0.0.1" && process.env.NODE_ENV!=="production") env.PGSSLMODE="disable";
+  for (const executable of ["pg_dump", "age"]) {
+    const available=env.PATH?.split(path.delimiter).filter(Boolean).some(dir=>{
+      const file=path.join(dir,executable);
+      try { accessSync(file,constants.X_OK); return statSync(file).isFile(); }
+      catch { return false; }
+    });
+    if (!available) throw new BackupSetupError(`${executable} is not installed or not available to the backend service.`);
+  }
   return {recipient,env};
 }
+
+export function backupSpaceError(available: number) {
+  return available-reserve<1024**2 ? "Disk space is low. Keep at least 1 GiB free." : null;
+}
+
 export function start(target:"server"|"local", actor:number) {
   const settings=config();
   const {db,dir}=store();
-  if(db.prepare("SELECT id FROM jobs WHERE status='running'").get()) throw new Error("A backup is already running.");
-  const budget=freeBytes()-reserve;
-  if(budget<1024**2) throw new Error("Disk space is low. Keep at least 1 GiB free.");
+  if(db.prepare("SELECT id FROM jobs WHERE status='running'").get()) throw new BackupSetupError("A backup is already running.");
+  const available=freeBytes();
+  const spaceError=backupSpaceError(available);
+  if(spaceError) throw new BackupSetupError(spaceError);
+  const budget=available-reserve;
   const id=randomUUID();
   db.prepare("INSERT INTO jobs(id,target,status,requestedBy,startedAt) VALUES(?,?,'running',?,?)").run(id,target,actor,new Date().toISOString());
   void run().catch(()=>{
