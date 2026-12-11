@@ -1,7 +1,7 @@
 import express, {Request, Response} from "express";
 import prisma from "../prisma/client";
 import { canManageClass } from "../lib/teacherClassScope";
-import { AuthRequest, auth, isExecutiveRole, isStaffRole } from "../middleware/auth";
+import { AuthRequest, auth, isExecutiveRole, isSchoolAdministratorRole, isStaffRole } from "../middleware/auth";
 import { logAudit } from "../utils/audit";
 import { serverCache } from "../utils/cache";
 const router = express.Router();
@@ -236,6 +236,51 @@ router.post("/create-exam", auth, async(req: AuthRequest, res: Response) => {
         return res.status(400).json({ message: "Error in creating the exam" });
     }
 });
+router.delete("/delete-exam", auth, async (req: AuthRequest, res: Response) => {
+    if (!isSchoolAdministratorRole(req.user?.role)) {
+        return res.status(403).json({ message: "Only authorized school administrators can delete exams." });
+    }
+    const { classId, examName, examIds, confirmationName } = req.body ?? {};
+    if (!Number.isSafeInteger(classId) || classId <= 0 ||
+        typeof examName !== "string" || !examName.trim() ||
+        typeof confirmationName !== "string" || confirmationName.trim() !== examName.trim() ||
+        !Array.isArray(examIds) || !examIds.length || examIds.length > 200 ||
+        examIds.some((id: unknown) => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) ||
+        new Set(examIds).size !== examIds.length) {
+        return res.status(400).json({ message: "Select a valid examination and type its exact name to confirm." });
+    }
+
+    try {
+        const result = await prisma.$transaction(async tx => {
+            const group = await tx.exam.findMany({ where: { classId, name: examName }, select: { id: true } });
+            if (!group.length) return { error: "missing" as const };
+            const currentIds = new Set(group.map(exam => exam.id));
+            if (currentIds.size !== examIds.length || examIds.some(id => !currentIds.has(id))) {
+                return { error: "changed" as const };
+            }
+            const linked = { examId: { in: examIds } };
+            const marks = await tx.mark.deleteMany({ where: linked });
+            // Report cards reference the exam and cascade when it is deleted.
+            const exams = await tx.exam.deleteMany({ where: { id: { in: examIds }, classId, name: examName } });
+            if (exams.count !== examIds.length) throw new Error("Exam group changed during deletion");
+            return { examsDeleted: exams.count, marksDeleted: marks.count };
+        }, { isolationLevel: "Serializable" });
+
+        if (result.error === "missing") return res.status(404).json({ message: "This examination no longer exists. Refresh the examination list." });
+        if (result.error === "changed") return res.status(409).json({ message: "This examination changed since it was opened. Refresh and review it before deleting." });
+        serverCache.clear();
+        await logAudit({ req, action: "DELETE_EXAM", tag: "EXAM", entityType: "Exam", entityId: examIds[0],
+            details: `Deleted examination "${examName}" (class #${classId}): ${result.examsDeleted} subject entries and ${result.marksDeleted} marks.` });
+        return res.json({ message: "Examination and marks deleted.", data: result });
+    } catch (error: any) {
+        if (error?.code === "P2034" || error?.code === "P2003") {
+            return res.status(409).json({ message: "The examination was changed while deleting. Refresh the list and try again." });
+        }
+        console.error("[delete-exam]", { code: error?.code, type: error?.name });
+        return res.status(500).json({ message: "Could not delete the examination. Please try again." });
+    }
+});
+
 router.post("/release-exam", auth, async(req: AuthRequest, res: Response) => {
     try {
         if (!isStaffRole(req.user.role)) {
