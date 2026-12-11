@@ -3,7 +3,7 @@ import { assignedClasses } from "../lib/teacherClassScope";
 import express, {Request, Response} from "express";
 import prisma from "../prisma/client";
 import { resolveAuthUserId } from "../lib/authIdentity";
-import { AuthRequest, auth, isExecutiveRole } from "../middleware/auth";
+import { AuthRequest, auth, isExecutiveRole, isSchoolAdministratorRole } from "../middleware/auth";
 import { logAudit } from "../utils/audit";
 import { serverCache } from "../utils/cache";
 import { matchStudentRecord } from "../utils/studentMatcher";
@@ -989,14 +989,14 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                     const finalTuitionTotal = tuitionTotal > 0 ? tuitionTotal : (t1 + t2 + t3);
                     const feeRecord = await tx.fee.upsert({
                         where: {
-                            studentId_type_academicYear: {
+                            studentId_type_academicYear_categoryKey: {
+                                categoryKey: "",
                                 studentId,
                                 type: "TUITION",
                                 academicYear,
                             },
                         },
                         update: {
-                            title: "Tuition Fee",
                             total: finalTuitionTotal,
                         },
                         create: {
@@ -1025,26 +1025,26 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                     const finalTransTotal = transFee > 0 ? transFee : (transT1 + transT2);
                     const feeRecord = await tx.fee.upsert({
                         where: {
-                            studentId_type_academicYear: {
+                            studentId_type_academicYear_categoryKey: {
+                                categoryKey: "",
                                 studentId,
-                                type: "BUS",
+                                type: "TRANSPORT",
                                 academicYear,
                             },
                         },
                         update: {
-                            title: "Transport Fee",
                             total: finalTransTotal,
                         },
                         create: {
                             studentId,
-                            type: "BUS",
+                            type: "TRANSPORT",
                             academicYear,
                             title: "Transport Fee",
                             total: finalTransTotal,
                         },
                     });
                     rowFeesUpserted++;
-                    feesProcessed.push(`BUS (₹${finalTransTotal})`);
+                    feesProcessed.push(`TRANSPORT (₹${finalTransTotal})`);
 
                     const routeNote = place ? `Route: ${place}` : "";
                     if (transT1 > 0) await syncPayment(feeRecord.id, transT1, `Transport Term 1${routeNote ? " | " + routeNote : ""}`, receiptStr);
@@ -1060,14 +1060,14 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                     const finalBooksTotal = (booksFee || 0) + (extraUniform || 0);
                     const feeRecord = await tx.fee.upsert({
                         where: {
-                            studentId_type_academicYear: {
+                            studentId_type_academicYear_categoryKey: {
+                                categoryKey: "",
                                 studentId,
                                 type: "BOOKS_UNIFORM",
                                 academicYear,
                             },
                         },
                         update: {
-                            title: "Books & Uniform",
                             total: finalBooksTotal,
                         },
                         create: {
@@ -1097,14 +1097,14 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                 if (regPaid > 0) {
                     const feeRecord = await tx.fee.upsert({
                         where: {
-                            studentId_type_academicYear: {
+                            studentId_type_academicYear_categoryKey: {
+                                categoryKey: "",
                                 studentId,
                                 type: "REGISTRATION",
                                 academicYear,
                             },
                         },
                         update: {
-                            title: "Admission & Registration Fee",
                             total: regPaid,
                         },
                         create: {
@@ -1173,11 +1173,11 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
     }
 });
 
-function parseFeeType(rawType: any): "TUITION" | "BUS" | "EXAM" | "BOOKS_UNIFORM" | "REGISTRATION" | "OTHER" {
+function parseFeeType(rawType: any): "TUITION" | "TRANSPORT" | "EXAM" | "BOOKS_UNIFORM" | "REGISTRATION" | "OTHER" {
     if (!rawType) return "OTHER";
     const str = String(rawType).toUpperCase().trim();
     if (str === "TUITION" || str.includes("TUITION") || str.includes("ACADEMIC")) return "TUITION";
-    if (str === "BUS" || str.includes("BUS") || str.includes("TRANSPORT")) return "BUS";
+    if (str === "BUS" || str.includes("BUS") || str.includes("TRANSPORT")) return "TRANSPORT";
     if (str === "EXAM" || str.includes("EXAM") || str.includes("TEST")) return "EXAM";
     if (str === "BOOKS_UNIFORM" || str.includes("BOOK") || str.includes("UNIFORM")) return "BOOKS_UNIFORM";
     if (str === "REGISTRATION" || str.includes("REG") || str.includes("ADMISSION")) return "REGISTRATION";
@@ -1185,13 +1185,19 @@ function parseFeeType(rawType: any): "TUITION" | "BUS" | "EXAM" | "BOOKS_UNIFORM
 }
 
 const parsePositiveMoney = (value: unknown): number | null => {
+    if (typeof value !== "number" && typeof value !== "string") return null;
     if (typeof value === "string" && !/^\d+(?:\.\d{1,2})?$/.test(value.trim())) return null;
     const amount = Number(value);
-    return Number.isFinite(amount) && amount > 0 && amount <= 1000000000 ? Math.round(amount * 100) / 100 : null;
+    const cents = Math.round(amount * 100);
+    return Number.isFinite(amount) && cents > 0 && cents <= 9999999999 && Math.abs(amount * 100 - cents) < 0.0001 ? cents / 100 : null;
 };
 
 const validAcademicYear = (value: unknown): value is string =>
     typeof value === "string" && /^\d{4}-\d{4}$/.test(value.trim());
+
+const cleanFeeTitle = (value: string) => value.trim().replace(/\s+/g, " ");
+const feeCategoryKey = (type: string, title: string) => type === "OTHER" ? cleanFeeTitle(title).toLowerCase() : "";
+const defaultFeeTitle = (type: string) => type === "TRANSPORT" ? "Transport Fee" : type;
 
 router.post("/create-fee", auth, async(req: AuthRequest, res: Response) => {
     try {
@@ -1210,70 +1216,17 @@ router.post("/create-fee", auth, async(req: AuthRequest, res: Response) => {
             return res.status(404).json({ message: "Student record not found." });
         }
 
-        const feeTitle = (title || type).trim();
         const feeTypeEnum = parseFeeType(type);
-        const normalizedYear = academicYear.trim();
-
-        const result = await prisma.$transaction(async(tx) => {
-            const existingFee = await tx.fee.findUnique({
-                where: {
-                    studentId_type_academicYear: {
-                        studentId: parsedStudentId,
-                        type: feeTypeEnum,
-                        academicYear: normalizedYear
-                    }
-                },
-                include: {
-                    payments: true
-                }
-            });
-
-            if (existingFee) {
-                // If a fee record for this type already exists, increase the total amount
-                // and append the new description if it's different.
-                const newTotal = Number(existingFee.total) + parsedTotal;
-                const updatedTitle = existingFee.title && existingFee.title !== feeTitle
-                    ? `${existingFee.title} + ${feeTitle}`
-                    : (feeTitle || existingFee.title);
-
-                const updatedFee = await tx.fee.update({
-                    where: { id: existingFee.id },
-                    data: {
-                        total: newTotal,
-                        title: updatedTitle
-                    },
-                    include: {
-                        student: true,
-                        payments: {
-                            include: {
-                                verifiedBy: true
-                            }
-                        }
-                    }
-                });
-                return updatedFee;
-            }
-
-            const fee = await tx.fee.create({
-                data: {
-                    studentId: parsedStudentId,
-                    title: feeTitle,
-                    type: feeTypeEnum,
-                    total: parsedTotal,
-                    academicYear: normalizedYear
-                },
-
-                include: {
-                    student: true,
-                    payments: {
-                        include: {
-                            verifiedBy: true
-                        }
-                    }
-                }
-            });
-
-            return fee;
+        const feeTitle = cleanFeeTitle(typeof title === "string" ? title : typeof type === "string" ? type : "");
+        if (!feeTitle || feeTitle.length > 160) return res.status(400).json({message:"Enter a fee title of up to 160 characters."});
+        const displayTitle = feeTypeEnum === "TRANSPORT" && /^bus( fee)?$/i.test(feeTitle) ? "Transport Fee" : feeTitle;
+        const academicYearKey = academicYear.trim();
+        const identity = {studentId:parsedStudentId, type:feeTypeEnum, academicYear:academicYearKey, categoryKey:feeCategoryKey(feeTypeEnum, displayTitle)};
+        const result = await prisma.fee.upsert({
+            where:{studentId_type_academicYear_categoryKey:identity},
+            create:{...identity,title:displayTitle,total:parsedTotal},
+            update:{total:{increment:parsedTotal}},
+            include:{student:true,payments:{include:{verifiedBy:true}}},
         });
 
         const studentInfo = await prisma.student.findUnique({
@@ -1319,8 +1272,10 @@ router.post("/create-class-fee", auth, async(req: AuthRequest, res: Response) =>
             return res.status(404).json({ message: "Class record not found." });
         }
 
-        const feeTitle = title || type;
         const feeTypeEnum = parseFeeType(type);
+        const feeTitle = cleanFeeTitle(typeof title === "string" ? title : typeof type === "string" ? type : "");
+        if (!feeTitle || feeTitle.length > 160) return res.status(400).json({message:"Enter a fee title of up to 160 characters."});
+        const displayTitle = feeTypeEnum === "TRANSPORT" && /^bus( fee)?$/i.test(feeTitle) ? "Transport Fee" : feeTitle;
 
         const students = await prisma.student.findMany({
             where: { classId: parsedClassId }
@@ -1330,23 +1285,12 @@ router.post("/create-class-fee", auth, async(req: AuthRequest, res: Response) =>
             return res.status(404).json({ message: "No students enrolled in this class" });
         }
 
-        let addedCount = 0;
-        let skippedCount = 0;
-
-        await prisma.$transaction(async (tx) => {
-            for (const student of students) {
-                const existing = await tx.fee.findUnique({
-                    where: { studentId_type_academicYear: { studentId: student.id, type: feeTypeEnum, academicYear: academicYear.trim() } },
-                    select: { id: true },
-                });
-                if (existing) {
-                    skippedCount++;
-                    continue;
-                }
-                await tx.fee.create({ data: { studentId: student.id, title: feeTitle, type: feeTypeEnum, total: parsedTotal, academicYear: academicYear.trim() } });
-                addedCount++;
-            }
+        const {count: addedCount} = await prisma.fee.createMany({
+            data: students.map(student => ({studentId:student.id,title:displayTitle,type:feeTypeEnum,
+                total:parsedTotal,academicYear:academicYear.trim(),categoryKey:feeCategoryKey(feeTypeEnum,displayTitle)})),
+            skipDuplicates:true,
         });
+        const skippedCount = students.length - addedCount;
 
         const classObj = await prisma.class.findUnique({
             where: { id: Number(classId) },
@@ -1480,7 +1424,7 @@ router.put("/update-fee/:id", auth, async(req: AuthRequest, res: Response) => {
             return res.status(403).json({message: "Unauthorized request"})
         }
 
-        const {type, total, academicYear} = req.body;
+        const {type, title, total, academicYear} = req.body;
         const parsedTotal = parsePositiveMoney(total);
         if (!type || parsedTotal === null || !validAcademicYear(academicYear)) {
             return res.status(400).json({message: "Fee type, a positive amount with at most 2 decimals, and a valid academic year are required."});
@@ -1491,48 +1435,29 @@ router.put("/update-fee/:id", auth, async(req: AuthRequest, res: Response) => {
             return res.status(400).json({message: "Invalid fee id"});
         }
 
-        const fee_ = await prisma.fee.findUnique({
-            where: {id: feeId}
-        })
-
-        if (!fee_) {
-            return res.status(404).json({message: "Fee data not existed, Contact developer"});
+        if (title !== undefined && (typeof title !== "string" || !cleanFeeTitle(title) || cleanFeeTitle(title).length > 160)) {
+            return res.status(400).json({message:"Enter a fee card name of up to 160 characters."});
         }
-
-        const paidForFee = await prisma.payment.aggregate({
-            where: { feeId, status: "SUCCESS" },
-            _sum: { amount: true },
-        });
-        if (parsedTotal + 0.005 < Number(paidForFee._sum.amount || 0)) {
-            return res.status(422).json({ message: "Fee total cannot be lower than payments already recorded for this fee." });
-        }
-
-        const duplicate = await prisma.fee.findFirst({
-            where: {
-                studentId: fee_.studentId,
-                type: parseFeeType(type),
-                academicYear: academicYear.trim(),
-                NOT: { id: feeId }
+        const nextType = parseFeeType(type);
+        const result = await prisma.$transaction(async tx => {
+            await tx.$queryRaw`SELECT "id" FROM "Fee" WHERE "id" = ${feeId} FOR UPDATE`;
+            const previous = await tx.fee.findUnique({where:{id:feeId}});
+            if (!previous) return {error:"missing" as const};
+            const paid = await tx.payment.aggregate({where:{feeId,status:"SUCCESS"},_sum:{amount:true}});
+            if (parsedTotal !== Number(previous.total) && parsedTotal + 0.005 < Number(paid._sum.amount || 0)) {
+                return {error:"paid" as const};
             }
+            const nextTitle = cleanFeeTitle(title ?? previous.title ?? defaultFeeTitle(nextType)) || defaultFeeTitle(nextType);
+            const displayTitle = nextType === "TRANSPORT" && /^bus( fee)?$/i.test(nextTitle) ? "Transport Fee" : nextTitle;
+            const categoryKey = feeCategoryKey(nextType, displayTitle);
+            const updatedFee = await tx.fee.update({where:{id:feeId},
+                data:{type:nextType,total:parsedTotal,academicYear:academicYear.trim(),title:displayTitle,categoryKey},
+                include:{student:true}});
+            return {previous,updatedFee};
         });
-
-        if (duplicate) {
-            return res.status(400).json({
-                message: "Fee with same type and academic year already exists for this student"
-            });
-        }
-
-        const updatedFee = await prisma.fee.update({
-            where: {id: feeId},
-            data: {
-                type: parseFeeType(type),
-                total: parsedTotal,
-                academicYear: academicYear.trim(),
-            },
-            include: {
-                student: true
-            }
-        });
+        if (result.error === "missing") return res.status(404).json({message:"Fee card not found."});
+        if (result.error === "paid") return res.status(422).json({message:"Fee total cannot be lower than payments already recorded for this fee."});
+        const {previous:fee_,updatedFee} = result;
 
         const oldTotal = Number(fee_.total) || 0;
         const newTotal = Number(total) || 0;
@@ -1544,15 +1469,18 @@ router.put("/update-fee/:id", auth, async(req: AuthRequest, res: Response) => {
             req,
             action: "UPDATE_FEE",
             tag: "FEE",
-            details: `[FEE BILL UPDATED] Performed by ${req.user.name || req.user.role} (${req.user.role}). Updated Fee ID #${feeId} for ${stNameStr}. Type: ${type}, Academic Year: ${academicYear}. Fee total was ${changeDir} (Previous: ₹${oldTotal.toLocaleString('en-IN')}, New: ₹${newTotal.toLocaleString('en-IN')}).`,
+            details: `[FEE BILL UPDATED] Updated Fee ID #${feeId} for ${stNameStr}. Name: "${fee_.title ?? fee_.type}" → "${updatedFee.title}". Type: ${nextType}, Academic Year: ${academicYear}. ${changeDir} (Previous: ₹${oldTotal.toLocaleString('en-IN')}, New: ₹${newTotal.toLocaleString('en-IN')}).`,
             entityType: "Fee",
             entityId: feeId,
         });
 
-        res.json({message: "Fee detailes updated", data: {updatedFee}});
-    } catch (err) {
-        console.log(err);
-        return res.status(403).json({message: "Error in editing fee cetails, Contact developer"});
+        serverCache.invalidate("get-fees");
+        serverCache.invalidate("get-students");
+        res.json({message: "Fee details updated", data: {updatedFee}});
+    } catch (err: any) {
+        if (err?.code === "P2002") return res.status(409).json({message:"That fee category already exists for this student and academic year. Existing cards were not merged."});
+        console.error("[update-fee]", {code:err?.code});
+        return res.status(500).json({message:"Could not update the fee card."});
     }
 })
 
@@ -1646,8 +1574,8 @@ router.put("/update-payment/:id", auth, async(req: AuthRequest, res: Response) =
 // Deliberately limited to school executives: removing a student also removes their
 // non-financial school records. Recorded payments must be retained and block deletion.
 router.delete("/:id", auth, async (req: AuthRequest, res: Response) => {
-    if (!isExecutiveRole(req.user?.role)) {
-        return res.status(403).json({ message: "Only school executives can delete students" });
+    if (!isSchoolAdministratorRole(req.user?.role)) {
+        return res.status(403).json({ message: "Only authorized school administrators can delete students" });
     }
 
     const studentId = Number(req.params.id);
