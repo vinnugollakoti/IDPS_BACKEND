@@ -1,6 +1,6 @@
 # School database backups
 
-The portal creates a PostgreSQL custom archive with pg_dump and streams it through age encryption. The school keeps the age private identity offline. Both buttons produce the same format. **Save to server SSD** retains an archive on the mount. **Download locally** stages the encrypted file there for 24 hours so a browser can download or retry without holding it in memory. Both are manual snapshots.
+The portal creates a PostgreSQL custom archive with pg_dump and streams it through age encryption. The school keeps the age private identity offline. Both buttons produce the same format. **Save to server SSD** retains an archive on the mount. **Download locally** stages the encrypted file there for 24 hours. When its status is Ready, select **Download archive** in the history to stream it to the browser's download manager. Both are manual snapshots. The dashboard reports missing backup configuration, tools and low disk space before accepting a new job; existing archives remain downloadable when the catalog is reachable.
 
 ## Enable on the backend
 
