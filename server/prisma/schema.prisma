@@ -518,6 +518,7 @@ model Fee {
 
   title        String?
   type         FeeType @default(OTHER)
+  categoryKey  String @default("")
   total        Decimal @db.Decimal(10, 2)
   academicYear String
 
@@ -529,7 +530,7 @@ model Fee {
 
   @@index([type])
   @@index([createdAt])
-  @@unique([studentId, type, academicYear])
+  @@unique([studentId, type, academicYear, categoryKey])
 }
 
 model Payment {
@@ -636,7 +637,7 @@ enum AttendanceStatus {
 
 enum FeeType {
   TUITION
-  BUS
+  TRANSPORT
   EXAM
   BOOKS_UNIFORM
   REGISTRATION

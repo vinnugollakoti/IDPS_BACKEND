@@ -110,6 +110,9 @@ router.get("/analytics", auth, async (req: AuthRequest, res: Response) => {
     if (!isStaffRole(req.user.role)) return res.status(403).json({ message: "Only school staff can view attendance" });
     const date = dayStart(typeof req.query.date === "string" ? req.query.date : undefined);
     const classId = req.query.classId ? Number(req.query.classId) : null;
+    if (!Number.isFinite(date.getTime()) || (classId !== null && (!Number.isSafeInteger(classId) || classId <= 0))) {
+      return res.status(400).json({ message: "Select a valid attendance date and class." });
+    }
     const teacherClassIds = await assignedTeacherClassIds(req);
     if (req.user.role === "TEACHER" && !teacherClassIds?.length) {
       return res.json({ message: "Attendance analytics fetched", data: { total: 0, present: 0, absent: 0, students: [] } });
@@ -136,9 +139,10 @@ router.get("/analytics", auth, async (req: AuthRequest, res: Response) => {
     const attendanceByStudent = new Map(sessions.flatMap((session) => session.attendances.map((attendance) => [attendance.studentId, attendance] as const)));
     const present = students.filter((student) => attendanceByStudent.get(student.id)?.status === "PRESENT").length;
     const halfDays = students.filter((student) => { const attendance = attendanceByStudent.get(student.id); return attendance?.status === "PRESENT" && attendance.afternoonStatus === "ABSENT"; }).length;
-    res.json({ message: "Attendance analytics fetched", data: { total: students.length, present, absent: Math.max(0, students.length - present), halfDays, equivalentPresent: present - halfDays / 2, students: students.map((student) => { const attendance = attendanceByStudent.get(student.id); return { ...student, present: attendance?.status === "PRESENT", morningStatus: attendance?.status ?? "ABSENT", afternoonStatus: attendance?.afternoonStatus ?? attendance?.status ?? "ABSENT" }; }) } });
+    res.json({ message: "Attendance analytics fetched", data: { total: students.length, present, absent: Math.max(0, students.length - present), halfDays, equivalentPresent: present - halfDays / 2, students: students.map((student) => { const attendance = attendanceByStudent.get(student.id); return { ...student, recorded: Boolean(attendance), present: attendance?.status === "PRESENT", morningStatus: attendance?.status ?? "ABSENT", afternoonStatus: attendance?.afternoonStatus ?? attendance?.status ?? "ABSENT" }; }) } });
   } catch (error: any) {
-    res.status(500).json({ message: "Failed to fetch attendance analytics", error: error?.message });
+    console.error("[attendance analytics]", { code: error?.code, type: error?.name });
+    res.status(500).json({ message: "Failed to fetch attendance analytics" });
   }
 });
 
