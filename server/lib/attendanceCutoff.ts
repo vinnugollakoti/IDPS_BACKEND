@@ -1,0 +1,46 @@
+const DAY_MS = 86_400_000;
+const indiaOffsetMs = 330 * 60_000;
+
+// Attendance dates are stored as UTC midnight labels for Indian school days.
+export const schoolDate = (instant = new Date()) =>
+  new Date(instant.getTime() + indiaOffsetMs).toISOString().slice(0, 10);
+
+export const attendanceDay = (key: string) => {
+  const result = new Date(`${key}T00:00:00.000Z`);
+  return /^\d{4}-\d{2}-\d{2}$/.test(key) && Number.isFinite(+result) && result.toISOString().slice(0, 10) === key
+    ? result : new Date(NaN);
+};
+
+export const attendanceWindows = (key: string) => ({
+  morningOpensAt: new Date(`${key}T08:30:00+05:30`),
+  morningClosesAt: new Date(`${key}T10:30:00+05:30`),
+  afternoonOpensAt: new Date(`${key}T13:00:00+05:30`),
+  afternoonClosesAt: new Date(`${key}T14:30:00+05:30`),
+});
+export const morningCutoff = (key: string) => attendanceWindows(key).morningClosesAt;
+export const morningClosed = (now = new Date()) => now >= morningCutoff(schoolDate(now));
+
+export const nextMorningCutoff = (now = new Date()) => {
+  const cutoff = +morningCutoff(schoolDate(now));
+  return new Date(cutoff > +now ? cutoff : cutoff + DAY_MS);
+};
+
+export function attendanceSessionAt(now: Date): "AM" | "PM" | null {
+  if (!Number.isFinite(+now)) return null;
+  const {morningOpensAt, morningClosesAt, afternoonOpensAt, afternoonClosesAt} = attendanceWindows(schoolDate(now));
+  if (now >= morningOpensAt && now < morningClosesAt) return "AM";
+  if (now >= afternoonOpensAt && now < afternoonClosesAt) return "PM";
+  return null;
+}
+
+export const scanMatchesSession = (scannedAt: Date, receivedAt: Date, session: "AM" | "PM") =>
+  attendanceSessionAt(scannedAt) === session && schoolDate(scannedAt) === schoolDate(receivedAt);
+
+export const morningWindowMessage = "Mark morning presence from 8:30 to 10:30 AM IST.";
+export const afternoonWindowMessage = "Mark afternoon presence from 1:00 to 2:30 PM IST.";
+export const scanWindowsMessage = "Scans must sync during their original attendance window: 8:30–10:30 AM or 1:00–2:30 PM IST.";
+
+export function dailyAttendance(morning: "PRESENT" | "ABSENT", afternoon: "PRESENT" | "ABSENT" | null) {
+  const pm = afternoon ?? morning;
+  return morning === pm ? morning : "HALF_DAY";
+}

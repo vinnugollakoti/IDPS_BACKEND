@@ -26,6 +26,7 @@ import ParentRouter from "./routes/parent"
 import DriverTripsRouter from "./routes/driverTrips"
 import BusesRouter from "./routes/buses"
 import prisma from "./prisma/client";
+import { scheduleAttendanceFinalization } from "./lib/finalizeAttendance";
 import { serverCache } from "./utils/cache";
 import { AuthRequest, auth, isExecutiveRole } from "./middleware/auth";
 dotenv.config();
@@ -267,6 +268,7 @@ app.get("/health/memory", auth, (req: AuthRequest, res: Response) => {
 const port = Number(process.env.PORT ?? 3000);
 const server = app.listen(port, () => {
     console.log(`Your server is running on port ${port}`);
+    scheduleAttendanceFinalization();
 });
 
 // ─── OOM Prevention Watchdog ──────────────────────────────────────────────────
