@@ -1,6 +1,8 @@
 import { storedReportCards } from "../utils/storedReportCards";
 import { isBusTripStale } from "../lib/busTripFreshness";
 import { reportCardDocument } from "../utils/reportCardDocument";
+import { dailyAttendance, schoolDate as currentSchoolDate } from "../lib/attendanceCutoff";
+import { finalizeTodayAttendance } from "../lib/finalizeAttendance";
 import express, { Response } from "express";
 import prisma from "../prisma/client";
 import { AuthRequest, auth, isExecutiveRole } from "../middleware/auth";
@@ -83,7 +85,9 @@ router.get("/attendance/:studentId", async (req: AuthRequest, res: Response) => 
     if (!Number.isSafeInteger(studentId) || studentId < 1) return res.status(400).json({ message: "Invalid student id" });
     const linked = await getLinkedStudent(req, studentId);
     if (!linked) return res.status(403).json({ message: "Student is not linked to this parent account" });
-    const month = typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month) ? req.query.month : new Date().toISOString().slice(0, 7);
+    const now = new Date();
+    const today = currentSchoolDate(now);
+    const month = typeof req.query.month === "string" && /^\d{4}-\d{2}$/.test(req.query.month) ? req.query.month : today.slice(0, 7);
     let start: Date; let end: Date;
     if (typeof req.query.startDate === "string" || typeof req.query.endDate === "string") {
       if (!safeDate(req.query.startDate) || !safeDate(req.query.endDate)) return res.status(400).json({ message: "Provide valid startDate and endDate in YYYY-MM-DD format" });
@@ -94,8 +98,10 @@ router.get("/attendance/:studentId", async (req: AuthRequest, res: Response) => 
       if (Number.isNaN(start.getTime())) return res.status(400).json({ message: "Invalid month" });
       end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
     }
-    const sessions = await prisma.attendanceSession.findMany({ where: { classId: linked.student.classId, date: { gte: start, lt: end } }, orderBy: { date: "asc" }, include: { attendances: { where: { studentId }, select: { status: true, afternoonStatus: true } } } });
-    const records = sessions.map(session => { const morning = session.attendances[0]?.status ?? "ABSENT"; const afternoon = session.attendances[0]?.afternoonStatus ?? morning; return { date: session.date.toISOString().slice(0, 10), status: morning === "PRESENT" && afternoon === "PRESENT" ? "PRESENT" : morning === "ABSENT" && afternoon === "ABSENT" ? "ABSENT" : "HALF_DAY", morningStatus: morning, afternoonStatus: afternoon }; });
+    if (start <= day(today) && day(today) < end) await finalizeTodayAttendance(now);
+    const sessions = await prisma.attendanceSession.findMany({ where: { classId: linked.student.classId, date: { gte: start, lt: end, lte: day(today) } }, orderBy: { date: "asc" }, include: { attendances: { where: { studentId }, select: { status: true, afternoonStatus: true } } } });
+    const records = sessions.filter(session => session.attendances.length > 0 || session.date < day(today))
+      .map(session => { const morning = session.attendances[0]?.status ?? "ABSENT"; const afternoon = session.attendances[0]?.afternoonStatus ?? morning; return { date: session.date.toISOString().slice(0, 10), status: dailyAttendance(morning, afternoon), morningStatus: morning, afternoonStatus: afternoon }; });
     const present = records.filter(item => item.status === "PRESENT").length;
     const halfDays = records.filter(item => item.status === "HALF_DAY").length;
     const absent = records.filter(item => item.status === "ABSENT").length;
