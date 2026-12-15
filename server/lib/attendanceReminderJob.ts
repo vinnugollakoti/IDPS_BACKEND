@@ -1,6 +1,7 @@
 import prisma from "../prisma/client";
 import { sendAttendanceReminder } from "./attendanceReminderDelivery";
 import { dueScheduledReminders, type ReminderEvent } from "./attendanceReminderSchedule";
+import { attendanceErrorDetails, claimAttendanceReminder, enqueueAttendanceReminders, finishAttendanceReminder, pendingAttendanceReminders } from "./attendanceReminderStore";
 
 export async function runAttendanceReminderJob(
   now = new Date(),
@@ -8,24 +9,18 @@ export async function runAttendanceReminderJob(
   clock: () => Date = () => new Date(),
 ) {
   const scheduled = dueScheduledReminders(now, process.env.ATTENDANCE_NOTIFICATION_DAYS);
-  if (scheduled.length) await prisma.attendanceReminder.createMany({ data: scheduled, skipDuplicates: true });
-  const pending = await prisma.attendanceReminder.findMany({
-    where: { claimedAt: null, dueAt: { lte: now }, validUntil: { gt: now } }, orderBy: { dueAt: "asc" }, take: 12,
-  });
+  await enqueueAttendanceReminders(prisma, scheduled);
+  const pending = await pendingAttendanceReminders(prisma, now);
   for (const event of pending) {
     const at = clock();
     // Durable claim before contacting either provider: restarts and concurrent replicas cannot resend it.
-    const claim = await prisma.attendanceReminder.updateMany({
-      where: { id: event.id, claimedAt: null, dueAt: { lte: at }, validUntil: { gt: at } },
-      data: { claimedAt: at },
-    });
-    if (!claim.count) continue;
+    if (!await claimAttendanceReminder(prisma, event.id, at)) continue;
     try {
       const result = await deliver(event);
-      await prisma.attendanceReminder.update({ where: { id: event.id }, data: { ...result, finishedAt: clock() } });
-      if (result.failed) console.warn("[attendance reminder] push delivery failures", { id: event.id, ...result });
-    } catch (error: any) {
-      console.error("[attendance reminder] dispatch interrupted", { id: event.id, code: error?.code });
+      await finishAttendanceReminder(prisma, event.id, result, clock());
+      console.info("[attendance reminder] dispatch completed", { id: event.id, ...result });
+    } catch (error) {
+      console.error("[attendance reminder] dispatch interrupted", { id: event.id, ...attendanceErrorDetails(error) });
     }
   }
 }
@@ -37,7 +32,7 @@ export function scheduleAttendanceReminders() {
     if (inFlight) return;
     inFlight = true;
     try { await runAttendanceReminderJob(); }
-    catch (error: any) { console.error("[attendance reminder scheduler]", { code: error?.code }); }
+    catch (error) { console.error("[attendance reminder scheduler]", attendanceErrorDetails(error)); }
     finally { inFlight = false; }
   };
   void tick();

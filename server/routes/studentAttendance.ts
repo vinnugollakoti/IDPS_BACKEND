@@ -6,6 +6,7 @@ import { resolveAuthUserId } from "../lib/authIdentity";
 import { logAudit } from "../utils/audit";
 import { afternoonWindowMessage, attendanceDay, attendanceWindows, dailyAttendance, morningWindowMessage, scanFitsWindow, scanWindowsMessage, schoolDate } from "../lib/attendanceCutoff";
 import { changeAttendanceWindow, getAttendanceWindow } from "../lib/attendanceWindowStore";
+import { attendanceErrorDetails } from "../lib/attendanceReminderStore";
 import { applyAfternoonMark, applyAttendanceScans } from "../lib/attendanceMarks";
 import { finalizeTodayAttendance, openSchoolAttendanceDay } from "../lib/finalizeAttendance";
 
@@ -50,7 +51,7 @@ router.put("/window/override", auth, async (req: AuthRequest, res: Response) => 
     return res.json({ data: result.status });
   } catch (error: any) {
     if (["P2034", "P2002"].includes(error?.code)) return res.status(409).json({ message: "Another office user changed attendance. Refresh and try again." });
-    console.error("[change attendance window]", { code: error?.code });
+    console.error("[change attendance window]", attendanceErrorDetails(error));
     return res.status(500).json({ message: "Could not update the attendance window." });
   }
 });
