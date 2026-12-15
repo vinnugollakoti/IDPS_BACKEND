@@ -4,7 +4,8 @@ import { AuthRequest, auth, isSchoolAdministratorRole, isStaffRole } from "../mi
 import { assignedTeacherClassIds as classIdsForTeacher } from "../lib/teacherClassScope";
 import { resolveAuthUserId } from "../lib/authIdentity";
 import { logAudit } from "../utils/audit";
-import { afternoonWindowMessage, attendanceDay, attendanceSessionAt, attendanceWindows, dailyAttendance, morningWindowMessage, scanMatchesSession, scanWindowsMessage, schoolDate } from "../lib/attendanceCutoff";
+import { afternoonWindowMessage, attendanceDay, attendanceWindows, dailyAttendance, morningWindowMessage, scanFitsWindow, scanWindowsMessage, schoolDate } from "../lib/attendanceCutoff";
+import { changeAttendanceWindow, getAttendanceWindow } from "../lib/attendanceWindowStore";
 import { applyAfternoonMark, applyAttendanceScans } from "../lib/attendanceMarks";
 import { finalizeTodayAttendance, openSchoolAttendanceDay } from "../lib/finalizeAttendance";
 
@@ -21,6 +22,39 @@ const assignedTeacherClassIds = async (req: AuthRequest) => {
   return classIdsForTeacher(resolveAuthUserId(req.user) ?? -1);
 };
 
+router.get("/window", auth, async (req: AuthRequest, res: Response) => {
+  if (!isStaffRole(req.user.role)) return res.status(403).json({ message: "Only school staff can view attendance hours." });
+  res.set("Cache-Control", "no-store");
+  try { return res.json({ data: await getAttendanceWindow() }); }
+  catch (error: any) {
+    console.error("[attendance window]", { code: error?.code });
+    return res.status(503).json({ message: "Could not check the attendance window." });
+  }
+});
+
+router.put("/window/override", auth, async (req: AuthRequest, res: Response) => {
+  if (!isSchoolAdministratorRole(req.user.role)) return res.status(403).json({ message: "Only the school office can reopen or close attendance." });
+  const now = new Date();
+  const { action, period, openedAt, date } = req.body ?? {};
+  const actor = resolveAuthUserId(req.user);
+  if (!actor || date !== schoolDate(now)) return res.status(400).json({ message: "Only today's attendance can be reopened or closed." });
+  const change = action === "OPEN" && (period === "AM" || period === "PM") ? { action, period } as const
+    : action === "CLOSE" && typeof openedAt === "string" ? { action, openedAt } as const : null;
+  if (!change) return res.status(400).json({ message: "Select a valid attendance window and action." });
+  try {
+    const result = await changeAttendanceWindow(actor, change, now);
+    if (!result) return res.status(409).json({ message: "This attendance window has changed or is not eligible. Refresh and try again." });
+    await logAudit({ req, action: action === "OPEN" ? "REOPEN_ATTENDANCE_WINDOW" : "CLOSE_ATTENDANCE_WINDOW", tag: "ATTENDANCE",
+      entityType: "AttendanceWindowOverride", entityId: date,
+      details: `${action === "OPEN" ? "Reopened" : "Closed"} ${result.record.period} attendance for ${date}.${action === "OPEN" ? ` Automatic expiry: ${result.record.expiresAt.toISOString()}.` : ""}` });
+    return res.json({ data: result.status });
+  } catch (error: any) {
+    if (["P2034", "P2002"].includes(error?.code)) return res.status(409).json({ message: "Another office user changed attendance. Refresh and try again." });
+    console.error("[change attendance window]", { code: error?.code });
+    return res.status(500).json({ message: "Could not update the attendance window." });
+  }
+});
+
 router.post("/batch-sync", auth, async (req: AuthRequest, res: Response) => {
   const receivedAt = new Date();
   try {
@@ -28,7 +62,8 @@ router.post("/batch-sync", auth, async (req: AuthRequest, res: Response) => {
     const items = Array.isArray(req.body?.items) ? req.body.items : [];
     if (!items.length) return res.json({ message: "Nothing to sync", data: { synced: 0, syncedCodes: [] } });
     const codes = [...new Set<string>(items.map((item: any) => String(item?.studentCode || "").trim().toUpperCase()).filter(Boolean))];
-    const window = attendanceSessionAt(receivedAt);
+    const windowStatus = await getAttendanceWindow(receivedAt);
+    const window = windowStatus.session;
     if (!window) {
       return res.json({ message: scanWindowsMessage, data: { synced: 0, syncedCodes: [], rejectedCodes: codes, rejectionMessage: scanWindowsMessage } });
     }
@@ -51,7 +86,7 @@ router.post("/batch-sync", auth, async (req: AuthRequest, res: Response) => {
       const code = String(item?.studentCode || "").trim().toUpperCase();
       const student = studentsByCode.get(code);
       if (!student) continue;
-      if (!scanMatchesSession(new Date(typeof item?.scannedAt === "string" ? item.scannedAt : NaN), receivedAt, window)) {
+      if (!scanFitsWindow(new Date(typeof item?.scannedAt === "string" ? item.scannedAt : NaN), windowStatus)) {
         expiredScan = true;
         continue;
       }
@@ -93,8 +128,8 @@ router.post("/day/open", auth, async (req: AuthRequest, res: Response) => {
   const now = new Date();
   const today = schoolDate(now);
   if (req.body?.date !== today) return res.status(400).json({ message: "Only today's register can be opened." });
-  if (!attendanceSessionAt(now)) return res.status(409).json({ message: scanWindowsMessage });
   try {
+    if (!(await getAttendanceWindow(now)).session) return res.status(409).json({ message: "Attendance is currently closed." });
     await openSchoolAttendanceDay(attendanceDay(today));
     await finalizeTodayAttendance(now);
     await logAudit({ req, action: "OPEN_ATTENDANCE_DAY", tag: "ATTENDANCE", entityType: "AttendanceSession", details: `Opened the school attendance register for ${today}.` });
@@ -106,7 +141,8 @@ router.post("/day/open", auth, async (req: AuthRequest, res: Response) => {
 });
 
 router.put("/manual/:studentId", auth, async (req: AuthRequest, res: Response) => {
-  if (!isSchoolAdministratorRole(req.user?.role)) {
+  const isTeacher = req.user?.role === "TEACHER";
+  if (!isTeacher && !isSchoolAdministratorRole(req.user?.role)) {
     return res.status(403).json({ message: "Only authorized school office staff can mark attendance here." });
   }
   const studentId = Number(req.params.studentId);
@@ -118,13 +154,16 @@ router.put("/manual/:studentId", auth, async (req: AuthRequest, res: Response) =
   const today = schoolDate(now);
   const date = attendanceDay(today);
   if (dateKey !== today) return res.status(400).json({ message: "Only today's school attendance can be marked here." });
-  const window = attendanceSessionAt(now);
-  if (action === "PRESENT" && window !== "AM") return res.status(409).json({ message: morningWindowMessage });
-  if (action === "PM_PRESENT" && window !== "PM") return res.status(409).json({ message: afternoonWindowMessage });
-
   try {
+    const window = action === "PM_ABSENT" ? null : await getAttendanceWindow(now);
+    if (isTeacher && (action !== "PRESENT" || window?.session !== "AM" || window.source !== "manual")) {
+      return res.status(403).json({ message: "Teachers can mark morning presence from the roster only while the office has reopened AM attendance." });
+    }
+    if (action === "PRESENT" && window?.session !== "AM") return res.status(409).json({ message: morningWindowMessage });
+    if (action === "PM_PRESENT" && window?.session !== "PM") return res.status(409).json({ message: afternoonWindowMessage });
+    const teacherClasses = isTeacher ? await assignedTeacherClassIds(req) : null;
     const result = await prisma.$transaction(async tx => {
-      const student = await tx.student.findUnique({ where: { id: studentId }, select: { id: true, name: true, classId: true } });
+      const student = await tx.student.findFirst({ where: { id: studentId, ...(isTeacher ? { classId: { in: teacherClasses ?? [] } } : {}) }, select: { id: true, name: true, classId: true } });
       if (!student) return { error: "student" as const };
       const where = { classId_date: { classId: student.classId, date } };
       if (action === "PRESENT") {
@@ -169,7 +208,7 @@ router.put("/afternoon/:studentId", auth, async (req: AuthRequest, res: Response
     if (!Number.isSafeInteger(studentId) || studentId <= 0 || req.body?.date !== today || (status !== "PRESENT" && status !== "ABSENT")) {
       return res.status(400).json({ message: "Valid student, school date, and afternoon status are required" });
     }
-    if (status === "PRESENT" && attendanceSessionAt(now) !== "PM") return res.status(409).json({ message: afternoonWindowMessage });
+    if (status === "PRESENT" && (await getAttendanceWindow(now)).session !== "PM") return res.status(409).json({ message: afternoonWindowMessage });
     const teacherClassIds = await assignedTeacherClassIds(req);
     const student = await prisma.student.findFirst({ where: { id: studentId, ...(req.user.role === "TEACHER" ? { classId: { in: teacherClassIds || [] } } : {}) }, select: { id: true, name: true, classId: true } });
     if (!student) return res.status(403).json({ message: "Student is not in an assigned class" });
@@ -195,7 +234,8 @@ router.get("/analytics", auth, async (req: AuthRequest, res: Response) => {
     }
     const dateKey = date.toISOString().slice(0, 10);
     const windows = attendanceWindows(dateKey);
-    const timing = { ...windows, morningClosed: now >= windows.morningClosesAt, cutoffAt: windows.morningClosesAt.toISOString(), serverNow: now.toISOString() };
+    const timing = { ...windows, morningClosed: now >= windows.morningClosesAt, cutoffAt: windows.morningClosesAt.toISOString(), serverNow: now.toISOString(),
+      window: dateKey === today ? await getAttendanceWindow(now) : null };
     const teacherClassIds = await assignedTeacherClassIds(req);
     if (req.user.role === "TEACHER" && !teacherClassIds?.length) {
       return res.json({ message: "Attendance analytics fetched", data: { ...timing, schoolDayStarted: false, total: 0, present: 0, absent: 0, unmarked: 0, halfDays: 0, students: [] } });

@@ -371,6 +371,21 @@ model Homework {
   @@index([createdAt])
 }
 
+enum AttendancePeriod {
+  AM
+  PM
+}
+
+model AttendanceWindowOverride {
+  date       DateTime         @id @db.Date
+  period     AttendancePeriod
+  openedAt   DateTime
+  expiresAt  DateTime
+  openedById Int
+  closedAt   DateTime?
+  closedById Int?
+}
+
 model AttendanceSession {
   id Int @id @default(autoincrement())
 
