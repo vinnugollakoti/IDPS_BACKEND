@@ -21,7 +21,7 @@ function browserSubscription(raw: string): PushSubscription {
 
 export async function sendAttendanceReminder(event: ReminderEvent) {
   const tokens = await prisma.pushToken.findMany({
-    where: { user: { role: { in: ["TEACHER", "PRINCIPAL"] } } },
+    where: { user: { role: { in: ["TEACHER", "DIRECTOR", "PRINCIPAL", "RECEPTIONIST"] } } },
     select: { token: true, platform: true },
   });
   const { title, body } = attendanceReminderCopy(event);
