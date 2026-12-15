@@ -3,20 +3,62 @@ import { reportCardDocument } from "../utils/reportCardDocument";
 import express, { Response } from "express";
 import prisma from "../prisma/client";
 import { auth, AuthRequest, isExecutiveRole } from "../middleware/auth";
+import { assignedClasses } from "../lib/teacherClassScope";
+import { resolveAuthUserId } from "../lib/authIdentity";
 
 const router = express.Router();
 router.use(auth);
+function cardClassScope(req: AuthRequest) {
+  if (isExecutiveRole(req.user.role)) return {};
+  if (req.user.role !== "TEACHER") return null;
+  return assignedClasses(resolveAuthUserId(req.user) ?? -1);
+}
+
+router.get("/student/:studentId", async (req: AuthRequest, res: Response) => {
+  const studentId = Number(req.params.studentId);
+  const scope = cardClassScope(req);
+  if (!scope) return res.status(403).json({ message: "Report cards are not available for this role." });
+  if (!Number.isSafeInteger(studentId) || studentId < 1) return res.status(400).json({ message: "Invalid student." });
+  try {
+    const student = await prisma.student.findFirst({
+      where: { id: studentId, class: scope }, select: { classId: true },
+    });
+    if (!student) return res.status(404).json({ message: "Report cards are not available for this student." });
+    const exams = await prisma.exam.findMany({
+      where: { classId: student.classId },
+      orderBy: { id: "asc" },
+      select: { id: true, name: true, examDate: true, isReleased: true, marks: { where: { studentId }, select: { id: true } } },
+    });
+    const grouped = new Map<string, { examId: number; name: string; date: Date; hasMarks: boolean; published: boolean }>();
+    for (const exam of exams) {
+      const group = grouped.get(exam.name);
+      if (group) {
+        group.hasMarks ||= exam.marks.length > 0;
+        group.published &&= exam.isReleased;
+      } else {
+        grouped.set(exam.name, { examId: exam.id, name: exam.name, date: exam.examDate, hasMarks: exam.marks.length > 0, published: exam.isReleased });
+      }
+    }
+    const groups = [...grouped.values()];
+    const saved = new Set((await storedReportCards(studentId, groups.filter(group => !group.hasMarks).map(group => group.examId))).map(card => card.examId));
+    const cards = groups.filter(group => group.hasMarks || saved.has(group.examId))
+      .sort((a, b) => b.date.getTime() - a.date.getTime())
+      .map(({ examId, name, date, published }) => ({ examId, name, date, published }));
+    return res.set("Cache-Control", "private, no-store").json({ cards });
+  } catch (error: any) {
+    console.error("[student report cards]", { code: error?.code });
+    return res.status(500).json({ message: "Could not load report cards." });
+  }
+});
+
 router.route("/:examId/:studentId").all(async (req: AuthRequest, res: Response) => {
   const studentId = Number(req.params.studentId);
   const examId = Number(req.params.examId);
   if (!["GET", "PUT"].includes(req.method)) return res.sendStatus(405);
   if (![examId, studentId].every(id => Number.isSafeInteger(id) && id > 0)) return res.sendStatus(400);
   try {
-    const userId = Number(req.user.userId ?? req.user.id);
-    const scope = isExecutiveRole(req.user.role) ? {} : {
-      OR: [{ teacher: { userId } }, { teachers: { some: { teacher: { userId } } } }]
-    };
-    if (!isExecutiveRole(req.user.role) && req.user.role !== "TEACHER") return res.sendStatus(403);
+    const scope = cardClassScope(req);
+    if (!scope) return res.sendStatus(403);
     const exam = await prisma.exam.findFirst({ where: { id: examId, class: { ...scope, students: { some: { id: studentId } } } } });
     if (!exam) return res.sendStatus(404);
     const exams = await prisma.exam.findMany({ where: { name: exam.name, classId: exam.classId }, orderBy: { id: "asc" }, include: { subject: true, marks: { where: { studentId } } } });

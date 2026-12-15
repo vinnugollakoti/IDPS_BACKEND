@@ -386,6 +386,28 @@ model AttendanceWindowOverride {
   closedById Int?
 }
 
+enum AttendanceReminderKind {
+  OPEN
+  REMINDER
+  CLOSED
+}
+
+model AttendanceReminder {
+  id         String                 @id
+  period     AttendancePeriod
+  kind       AttendanceReminderKind
+  manual     Boolean                @default(false)
+  dueAt      DateTime
+  validUntil DateTime
+  closesAt   DateTime
+  claimedAt  DateTime?
+  finishedAt DateTime?
+  accepted   Int                    @default(0)
+  failed     Int                    @default(0)
+
+  @@index([claimedAt, dueAt])
+}
+
 model AttendanceSession {
   id Int @id @default(autoincrement())
 
