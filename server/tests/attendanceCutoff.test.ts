@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { attendanceDay, attendanceSessionAt, dailyAttendance, morningClosed, nextMorningCutoff, scanMatchesSession, schoolDate } from "../lib/attendanceCutoff";
+import { attendanceDay, attendanceSessionAt, dailyAttendance, effectiveAttendance, morningClosed, nextMorningCutoff, overrideExpiry, scanFitsWindow, scanMatchesSession, schoolDate } from "../lib/attendanceCutoff";
 
 test("10:30 AM IST is an exclusive deadline regardless of the server time zone", () => {
   const before = new Date("2026-12-14T04:59:59.999Z");
@@ -37,4 +37,23 @@ test("AM-only and PM-only are half days; a PM-only departure is fully absent", (
   assert.equal(dailyAttendance("PRESENT", "ABSENT"), "HALF_DAY");
   assert.equal(dailyAttendance("ABSENT", "PRESENT"), "HALF_DAY");
   assert.equal(dailyAttendance("ABSENT", "ABSENT"), "ABSENT");
+});
+
+test("an office extension is limited to its chosen session and closes early or on expiry", () => {
+  const at = (time: string) => new Date(`2026-12-15T${time}+05:30`);
+  const override = { period: "AM" as const, openedAt: at("11:00:00"), expiresAt: at("11:30:00"), closedAt: null };
+  assert.deepEqual(effectiveAttendance(at("10:59:59"), override).canOpen, ["AM"]);
+  const open = effectiveAttendance(at("11:10:00"), override);
+  assert.equal(open.session, "AM");
+  assert.equal(open.source, "manual");
+  assert.equal(scanFitsWindow(at("10:29:00"), open), false);
+  assert.equal(scanFitsWindow(at("11:00:00"), open), true);
+  assert.equal(scanFitsWindow(at("11:11:00"), open), false);
+  assert.equal(effectiveAttendance(at("11:30:00"), override).session, null);
+  assert.equal(effectiveAttendance(at("11:12:00"), {...override, closedAt: at("11:11:00")}).session, null);
+  assert.equal(effectiveAttendance(at("13:00:00"), override).session, "PM");
+  assert.deepEqual(effectiveAttendance(at("14:30:00")).canOpen, ["AM", "PM"]);
+  assert.equal(overrideExpiry(at("12:50:00")).toISOString(), at("13:00:00").toISOString());
+  assert.equal(overrideExpiry(at("11:00:00")).toISOString(), at("11:30:00").toISOString());
+  assert.equal(schoolDate(overrideExpiry(at("23:50:00"))), "2026-12-16");
 });
