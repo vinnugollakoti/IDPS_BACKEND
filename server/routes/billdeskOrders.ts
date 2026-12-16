@@ -51,7 +51,7 @@ router.get("/checkout/:token", async (req, res) => {
     if (!candidate) return null;
     const claim = await tx.billDeskUatOrder.updateMany({
       where: { ...where, id: candidate.id },
-      data: { checkoutHash: null, checkoutData: Prisma.DbNull },
+      data: { checkoutHash: null, checkoutData: Prisma.DbNull, nextCheck: new Date(Date.now() + 20_000) },
     });
     return claim.count ? candidate : null;
   });
@@ -149,6 +149,7 @@ router.post(path, async (req: AuthRequest, res) => {
     const order = await db.billDeskUatOrder.findFirst({
       where: {
         feeId: Number(req.params.feeId),
+        reservedFeeId: Number(req.params.feeId),
         merchantId: keys().merchant,
         status: { in: ["PENDING", "CANCEL_REQUESTED"] },
       },
@@ -182,7 +183,7 @@ router.post(path, async (req: AuthRequest, res) => {
   const feeId = Number(req.params.feeId);
   try {
     // Successful UAT attempts from earlier releases may still hold this reservation.
-    await db.billDeskUatOrder.updateMany({where: {reservedFeeId: feeId, merchantId: merchant, status: "SUCCESS"}, data: {reservedFeeId: null}});
+    await db.billDeskUatOrder.updateMany({where: {reservedFeeId: feeId, merchantId: merchant, status: "SUCCESS", transactionId: { not: null }}, data: {reservedFeeId: null}});
     await db.billDeskUatOrder.create({
       data: {
         id,

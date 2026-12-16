@@ -4,6 +4,7 @@ import { unseal, keys } from "../lib/billdeskGateway";
 import { notifyTransaction, checkOrderNow } from "../lib/billdeskReconcile";
 import { readReturnState, appReturnUrl } from "../lib/billdeskReturnState";
 import db from "../prisma/client";
+import { recordBillDeskTransaction } from "../lib/billdeskEvidence";
 
 const router = express.Router();
 router.use((_req, res, next) => {
@@ -13,25 +14,31 @@ router.use((_req, res, next) => {
 router.all(
   "/",
   express.urlencoded({ extended: false, limit: "64kb" }),
+  express.json({ limit: "64kb" }),
+  express.text({ type: ["application/jose", "text/plain"], limit: "64kb" }),
   async (req, res) => {
-    let event;
-    if (typeof req.body?.transaction_response === "string") {
-      try {
-        event = await unseal(req.body.transaction_response, true);
-      } catch {
-        return res.sendStatus(400);
-      }
-      if (event.mercid !== keys().merchant) return res.sendStatus(400);
-      await notifyTransaction(event);
-    }
     const state = readReturnState(req.query.state);
     if (req.query.state && !state) return res.sendStatus(400);
-    const orderId = state?.orderId || event?.orderid || req.body?.orderid;
+    const merchant = keys().merchant;
+    let event;
+    const payload = typeof req.body === "string" ? req.body : req.body?.transaction_response;
+    if (typeof payload === "string") {
+      try {
+        event = await unseal(payload.trim(), true);
+      } catch {
+        // A signed return state can trigger an independent status lookup, never a success.
+        if (!state) return res.sendStatus(400);
+        console.warn("BillDesk return signature could not be verified; checking gateway", { orderId: state.orderId });
+      }
+    }
+    if (event && event.mercid !== merchant) return res.sendStatus(400);
+    // Do not expose or look up orders from an unsigned, unbound order ID.
+    const orderId = state?.orderId || event?.orderid;
     const order =
       typeof orderId === "string"
         ? await db.billDeskUatOrder.findUnique({ where: { id: orderId } })
         : null;
-    if (!order || order.merchantId !== keys().merchant)
+    if (!order || order.merchantId !== merchant)
       return res.status(400).send("Payment reference could not be verified.");
     if (
       state &&
@@ -39,9 +46,10 @@ router.all(
     )
       return res.sendStatus(400);
     if (event && event.orderid !== order.id) return res.sendStatus(400);
+    if (event && await recordBillDeskTransaction(event)) await notifyTransaction(event);
     const closed =
       String(req.body?.terminal_state ?? req.query.terminal_state) === "111";
-    if (closed && !event) {
+    if (closed && !event && state) {
       await db.billDeskUatOrder.updateMany({
         where: { id: order.id, status: "PENDING" },
         data: {
