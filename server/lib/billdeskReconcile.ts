@@ -4,6 +4,8 @@ import { gatewayRequest, GatewayError, istDate, keys } from "./billdeskGateway";
 import type { BillDeskUatOrder } from "../generated/prisma/client";
 
 const hour = 3600000;
+const minute = 60000;
+const fastInquiry = () => new Date(Date.now() + 20_000);
 export const afterHour = () => new Date(Date.now() + hour);
 const working = [
   "PENDING",
@@ -28,14 +30,29 @@ function nextInquiry(order: BillDeskUatOrder) {
   return next > now.getTime() ? new Date(next) : afterHour();
 }
 
+const leaseWhere = (order: BillDeskUatOrder) => ({
+  id: order.id, status: order.status, verificationLeaseUntil: order.verificationLeaseUntil,
+});
+
+const matchingSuccess = (order: BillDeskUatOrder) => db.billDeskWebhookEvent.findFirst({
+  where: {
+    orderId: order.id, merchantId: order.merchantId, amount: order.amount, currency: "356", authStatus: "0300",
+  },
+  orderBy: { receivedAt: "desc" },
+  select: { transactionId: true, receivedAt: true },
+});
+
 async function reconcile(order: BillDeskUatOrder) {
   if (order.merchantId !== keys().merchant)
     throw new Error("Merchant configuration changed");
+  const signal = await matchingSuccess(order);
+  const transactionId = signal?.transactionId && /^[A-Za-z0-9]{14,35}$/.test(signal.transactionId)
+    ? signal.transactionId : undefined;
   let txn;
   try {
     txn = await gatewayRequest("transactions/get", {
       mercid: order.merchantId,
-      orderid: order.id,
+      ...(transactionId ? { transactionid: transactionId } : { orderid: order.id }),
       refund_details: "true",
     });
   } catch (error) {
@@ -43,6 +60,7 @@ async function reconcile(order: BillDeskUatOrder) {
     if (
       error instanceof GatewayError &&
       error.status === 404 &&
+      !signal && !await matchingSuccess(order) &&
       ["CANCEL_REQUESTED", "CANCELLED"].includes(order.status)
     ) {
       const nextDay = new Date(
@@ -50,7 +68,7 @@ async function reconcile(order: BillDeskUatOrder) {
           24 * hour,
       );
       await db.billDeskUatOrder.updateMany({
-        where: { id: order.id, updatedAt: order.updatedAt },
+        where: leaseWhere(order),
         data: {
           status: "CANCELLED",
           verificationLeaseUntil: null,
@@ -71,6 +89,7 @@ async function reconcile(order: BillDeskUatOrder) {
     txn.objectid !== "transaction" ||
     txn.orderid !== order.id ||
     txn.mercid !== order.merchantId ||
+    (transactionId && txn.transactionid !== transactionId) ||
     txn.currency !== "356" ||
     !/^\d+(\.\d{1,2})?$/.test(String(txn.amount)) ||
     !txn.transactionid
@@ -80,7 +99,7 @@ async function reconcile(order: BillDeskUatOrder) {
     data: Parameters<typeof db.billDeskUatOrder.updateMany>[0]["data"],
   ) =>
     db.billDeskUatOrder.updateMany({
-      where: { id: order.id, status: order.status, updatedAt: order.updatedAt },
+      where: leaseWhere(order),
       data: { ...data, verificationLeaseUntil: null },
     });
   const refunds = txn.refundInfo ?? [];
@@ -105,6 +124,16 @@ async function reconcile(order: BillDeskUatOrder) {
     return;
   }
   if (txn.auth_status === "0399") {
+    const recordedSuccess = signal ?? await matchingSuccess(order);
+    if (recordedSuccess) {
+      const recent = Date.now() - recordedSuccess.receivedAt.getTime() < 5 * minute;
+      await update({
+        ...(recent ? {} : { status: "REVIEW" }),
+        nextCheck: recent ? fastInquiry() : afterHour(),
+        reason: "BillDesk reported conflicting results. Do not pay again until the school confirms the payment.",
+      });
+      return;
+    }
     const dayEnd = new Date(
       Date.parse(istDate(order.createdAt).slice(0, 10) + "T01:30:00+05:30") +
         24 * hour,
@@ -120,9 +149,12 @@ async function reconcile(order: BillDeskUatOrder) {
     return;
   }
   if (txn.auth_status !== "0300") {
+    const latestSignal = signal ?? await matchingSuccess(order);
+    const fast = (latestSignal && Date.now() - latestSignal.receivedAt.getTime() < 5 * minute) ||
+      Date.now() - order.createdAt.getTime() < 5 * minute;
     if (order.status === "CANCEL_REQUESTED") {
       await update({
-        nextCheck: nextInquiry(order),
+        nextCheck: fast ? fastInquiry() : nextInquiry(order),
         reason:
           "Checkout closed. The bank is still confirming this payment. We will update it automatically.",
       });
@@ -130,6 +162,7 @@ async function reconcile(order: BillDeskUatOrder) {
     }
     const mayRetry =
       txn.auth_status === "0002" &&
+      !latestSignal &&
       process.env.BILLDESK_UAT_AUTO_CANCEL === "true" &&
       Date.now() - order.createdAt.getTime() >= hour &&
       order.status === "PENDING";
@@ -144,8 +177,10 @@ async function reconcile(order: BillDeskUatOrder) {
       return;
     }
     await update({
-      nextCheck: nextInquiry(order),
-      reason: "Check again after 60 minutes if your account was debited.",
+      nextCheck: fast ? fastInquiry() : nextInquiry(order),
+      reason: latestSignal
+        ? "BillDesk reported completion. We are waiting for independent confirmation. Do not pay again yet."
+        : "BillDesk has not confirmed this payment yet. Do not pay again while verification is pending.",
     });
     return;
   }
@@ -200,10 +235,48 @@ async function reconcile(order: BillDeskUatOrder) {
 
 // Claim before I/O. An interrupted worker becomes eligible again when its lease expires.
 let running = false;
+let releasedLegacySuccesses = false;
+async function verifyClaimedOrder(order: BillDeskUatOrder) {
+  try {
+    await reconcile(order);
+  } catch (error) {
+    const waiting = ["PENDING", "CANCEL_REQUESTED"].includes(order.status);
+    const configurationError = error instanceof GatewayError && error.category === "authentication_error";
+    await db.billDeskUatOrder.updateMany({
+      where: leaseWhere(order),
+      data: {
+        verificationLeaseUntil: null,
+        nextCheck: new Date(Date.now() + minute),
+        ...(waiting ? { reason: configurationError
+          ? "BillDesk verification is unavailable right now. The school is checking this payment; please do not pay again yet."
+          : "We could not confirm your payment yet. We will check again automatically." } : {}),
+      },
+    });
+    console.warn("BillDesk status verification deferred", {
+      orderId: order.id,
+      ...(error instanceof GatewayError ? { gatewayStatus: error.status, gatewayCode: error.code, gatewayCategory: error.category } :
+        { verificationError: error instanceof Error ? error.message : "Unknown failure" }),
+    });
+  } finally {
+    // A cancellation or callback can change the order while verification runs.
+    await db.billDeskUatOrder.updateMany({
+      where: { id: order.id, verificationLeaseUntil: order.verificationLeaseUntil },
+      data: { verificationLeaseUntil: null },
+    });
+  }
+}
+
 export async function checkDueOrders() {
   if (!isEnabled() || running) return;
   running = true;
   try {
+    if (!releasedLegacySuccesses) {
+      await db.billDeskUatOrder.updateMany({
+        where: { merchantId: keys().merchant, status: "SUCCESS", reservedFeeId: { not: null }, transactionId: { not: null } },
+        data: { reservedFeeId: null },
+      });
+      releasedLegacySuccesses = true;
+    }
     await db.billDeskUatOrder.updateMany({
       where: {
         checkoutHash: { not: null },
@@ -231,10 +304,11 @@ export async function checkDueOrders() {
       if (!claimed.length) continue;
       if (
         process.env.BILLDESK_UAT_AUTO_CANCEL === "true" &&
-        istDate(row.createdAt).slice(0, 10) !== istDate(new Date()).slice(0, 10)
+        istDate(row.createdAt).slice(0, 10) !== istDate(new Date()).slice(0, 10) &&
+        !await matchingSuccess(row)
       ) {
         await db.billDeskUatOrder.updateMany({
-          where: { id: row.id, updatedAt: claimed[0].updatedAt },
+          where: leaseWhere(claimed[0]),
           data: {
             nextCheck: null,
             verificationLeaseUntil: null,
@@ -245,21 +319,7 @@ export async function checkDueOrders() {
         });
         continue;
       }
-      try {
-        await reconcile(claimed[0]);
-      } catch (error) {
-        await db.billDeskUatOrder.updateMany({
-          where: { id: row.id, updatedAt: claimed[0].updatedAt },
-          data: {
-            verificationLeaseUntil: null,
-            nextCheck: new Date(Date.now() + 60000),
-          },
-        });
-        console.warn("BillDesk UAT reconciliation deferred", {
-          orderId: row.id,
-          ...(error instanceof GatewayError?{gatewayStatus:error.status,gatewayCode:error.code,gatewayCategory:error.category}:{verificationError:error instanceof Error?error.message:"Unknown failure"}),
-        });
-      }
+      await verifyClaimedOrder(claimed[0]);
     }
   } finally {
     running = false;
@@ -307,16 +367,5 @@ export async function checkOrderNow(id: string, fromReturn = false) {
     data: { verificationLeaseUntil: new Date(Date.now() + 60000) },
   });
   if (!claimed) return;
-  try {
-    await reconcile(claimed);
-  } catch (error) {
-    await db.billDeskUatOrder.updateMany({
-      where: { id, updatedAt: claimed.updatedAt },
-      data: {
-        verificationLeaseUntil: null,
-        nextCheck: new Date(Date.now() + 60000),
-      },
-    });
-    console.warn("BillDesk status verification deferred", { orderId: id, ...(error instanceof GatewayError?{gatewayStatus:error.status,gatewayCode:error.code,gatewayCategory:error.category}:{verificationError:error instanceof Error?error.message:"Unknown failure"}) });
-  }
+  await verifyClaimedOrder(claimed);
 }
