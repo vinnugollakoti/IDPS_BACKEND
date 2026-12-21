@@ -20,13 +20,23 @@ function browserSubscription(raw: string): PushSubscription {
 }
 
 export async function sendAttendanceReminder(event: ReminderEvent) {
+  const { title, body } = attendanceReminderCopy(event);
+  const payload = { id: event.id, title, body, type: "attendance-reminder", period: event.period, stage: event.kind, url: "/" };
   const tokens = await prisma.pushToken.findMany({
     where: { user: { role: { in: ["TEACHER", "DIRECTOR", "PRINCIPAL", "RECEPTIONIST"] } } },
     select: { token: true, platform: true },
   });
-  const { title, body } = attendanceReminderCopy(event);
-  const payload = { id: event.id, title, body, type: "attendance-reminder", period: event.period, stage: event.kind, url: "/" };
-  const ttl = () => Math.max(0, Math.floor((+event.validUntil - Date.now()) / 1000));
+  return dispatch(tokens, payload, event.validUntil);
+}
+
+export async function sendHolidayNotice(id: number, title: string, body: string) {
+  const tokens = await prisma.pushToken.findMany({ select: { token: true, platform: true } });
+  return dispatch(tokens, { id, title, body, type: "holiday", url: "/?noticeId=" + id }, new Date(Date.now()+86400000));
+}
+
+async function dispatch(tokens: {token:string; platform:string | null}[], payload: {title:string;body:string;[key:string]:unknown}, validUntil: Date) {
+  const { title, body } = payload;
+  const ttl = () => Math.max(0, Math.floor((+validUntil - Date.now()) / 1000));
   let accepted = 0;
   let failed = 0;
   const expo = tokens.filter(item => item.platform !== "web");

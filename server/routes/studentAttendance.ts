@@ -7,10 +7,38 @@ import { logAudit } from "../utils/audit";
 import { afternoonWindowMessage, attendanceDay, attendanceWindows, dailyAttendance, morningWindowMessage, scanFitsWindow, scanWindowsMessage, schoolDate } from "../lib/attendanceCutoff";
 import { changeAttendanceWindow, getAttendanceWindow } from "../lib/attendanceWindowStore";
 import { attendanceErrorDetails } from "../lib/attendanceReminderStore";
-import { applyAfternoonMark, applyAttendanceScans } from "../lib/attendanceMarks";
+import { applyAfternoonMark, applyAttendanceScans, ensureRegister } from "../lib/attendanceMarks";
 import { finalizeTodayAttendance, openSchoolAttendanceDay } from "../lib/finalizeAttendance";
 
+import { declareHoliday, holidayReason, registerAllowed, startHolidayDispatch } from "../lib/schoolHoliday";
+
 const router = express.Router();
+
+router.post("/holidays", auth, async (req: AuthRequest, res: Response) => {
+  const actor = resolveAuthUserId(req.user);
+  if (!actor || !isSchoolAdministratorRole(req.user.role)) return res.status(403).json({message:"School administrators only."});
+  const key = req.body?.date;
+  const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+  const date = attendanceDay(typeof key === "string" ? key : "");
+  if (!Number.isFinite(+date) || key < schoolDate() || !reason || reason.length > 240)
+    return res.status(400).json({message:"Choose today or a future date and enter a reason (up to 240 characters)."});
+  try {
+    const conflict = await declareHoliday(date,reason,actor);
+    if (conflict) return res.status(409).json({message:conflict});
+    startHolidayDispatch();
+    void logAudit({req,action:"DECLARE_HOLIDAY",tag:"ATTENDANCE",entityType:"SchoolHoliday",entityId:key,details:key + ": " + reason});
+    return res.status(201).json({data:{date:key,reason}});
+  } catch (error:any) {
+    console.error("[declare holiday]",error?.code);
+    return res.status(503).json({message:"Could not confirm the holiday. Check the calendar before retrying."});
+  }
+});
+
+router.get("/holidays", auth, async (req: AuthRequest, res: Response) => {
+  if (!isStaffRole(req.user.role)) return res.sendStatus(403);
+  const rows = await prisma.schoolHoliday.findMany({where:{date:{gte:attendanceDay(schoolDate())}},orderBy:{date:"asc"},select:{date:true,reason:true}});
+  res.set("Cache-Control","no-store").json({data:rows.map(row=>({...row,date:row.date.toISOString().slice(0,10)}))});
+});
 const dayStart = (value?: string) => {
   if (value && /^\d{4}-\d{2}-\d{2}$/.test(value)) return attendanceDay(value);
   const instant = value ? new Date(value) : new Date();
@@ -66,7 +94,9 @@ router.post("/batch-sync", auth, async (req: AuthRequest, res: Response) => {
     const windowStatus = await getAttendanceWindow(receivedAt);
     const window = windowStatus.session;
     if (!window) {
-      return res.json({ message: scanWindowsMessage, data: { synced: 0, syncedCodes: [], rejectedCodes: codes, rejectionMessage: scanWindowsMessage } });
+      const reason = "holiday" in windowStatus ? "School holiday. Attendance is closed." : scanWindowsMessage;
+      console.warn("[attendance batch rejected]", { date: windowStatus.date, count: codes.length, reason: "holiday" in windowStatus ? "holiday" : "closed" });
+      return res.json({ message: reason, data: { synced: 0, syncedCodes: [], rejectedCodes: codes, rejectionMessage: reason } });
     }
     const teacherClassIds = await assignedTeacherClassIds(req);
     if (req.user.role === "TEACHER" && !teacherClassIds?.length) {
@@ -100,27 +130,34 @@ router.post("/batch-sync", auth, async (req: AuthRequest, res: Response) => {
       grouped.set(key, group);
     }
     const syncedCodes: string[] = [];
+    let holiday = false;
     for (const group of grouped.values()) {
+      group.sort((a, b) => a.studentId - b.studentId);
       const accepted = await prisma.$transaction(async (tx) => {
-        const session = await tx.attendanceSession.upsert({
-          where: { classId_date: { classId: group[0].classId, date: group[0].date } },
-          update: {},
-          create: { classId: group[0].classId, date: group[0].date, takenById: teacher?.id ?? null, createdAt: group[0].date }
-        });
+        if (!await registerAllowed(tx, group[0].date)) return null;
+        const session = await ensureRegister(tx, group[0].classId, group[0].date, teacher?.id);
         return applyAttendanceScans(tx, session.id, group.map(entry => entry.studentId), window);
-      });
+      }, { isolationLevel: "ReadCommitted" });
+      if (!accepted) { holiday = true; continue; }
       for (const entry of group) {
         if (accepted.has(entry.studentId)) syncedCodes.push(entry.code);
         else recordedDeparture = true;
       }
     }
     const synced = syncedCodes.length;
-    const rejectionMessage = recordedDeparture ? "A departure was already recorded. If the student returned, use Mark PM present during the afternoon window."
-      : expiredScan ? scanWindowsMessage : undefined;
-    res.json({ message: "Attendance synced", data: { synced, syncedCodes, rejectedCodes: codes.filter((code) => !syncedCodes.includes(code)), rejectionMessage } });
+    const rejectionMessage = holiday ? "School holiday. Attendance is closed." : recordedDeparture ? "A departure was already recorded. If the student returned, use Mark PM present during the afternoon window."
+      : expiredScan ? scanWindowsMessage : synced < codes.length ? "Check the student code and your assigned class." : undefined;
+    const rejectedCodes = codes.filter(code => !syncedCodes.includes(code));
+    if (rejectedCodes.length) {
+      console.warn("[attendance batch rejected]", {
+        date: windowStatus.date, window, count: rejectedCodes.length, expiredScan, recordedDeparture, holiday,
+        outsideRoster: codes.filter(code => !studentsByCode.has(code)).length,
+      });
+    }
+    res.json({ message: "Attendance synced", data: { synced, syncedCodes, rejectedCodes, rejectionMessage } });
   } catch (error: any) {
-    console.error("[Student Attendance Sync]", error?.message);
-    res.status(500).json({ message: "Failed to sync student attendance", error: error?.message });
+    console.error("[Student Attendance Sync]", attendanceErrorDetails(error));
+    res.status(500).json({ message: "Could not confirm attendance. Please retry." });
   }
 });
 
@@ -131,7 +168,7 @@ router.post("/day/open", auth, async (req: AuthRequest, res: Response) => {
   if (req.body?.date !== today) return res.status(400).json({ message: "Only today's register can be opened." });
   try {
     if (!(await getAttendanceWindow(now)).session) return res.status(409).json({ message: "Attendance is currently closed." });
-    await openSchoolAttendanceDay(attendanceDay(today));
+    if (!await openSchoolAttendanceDay(attendanceDay(today))) return res.status(409).json({message:"School holiday."});
     await finalizeTodayAttendance(now);
     await logAudit({ req, action: "OPEN_ATTENDANCE_DAY", tag: "ATTENDANCE", entityType: "AttendanceSession", details: `Opened the school attendance register for ${today}.` });
     return res.json({ data: { date: today } });
@@ -164,13 +201,11 @@ router.put("/manual/:studentId", auth, async (req: AuthRequest, res: Response) =
     if (action === "PM_PRESENT" && window?.session !== "PM") return res.status(409).json({ message: afternoonWindowMessage });
     const teacherClasses = isTeacher ? await assignedTeacherClassIds(req) : null;
     const result = await prisma.$transaction(async tx => {
+      if (!await registerAllowed(tx,date)) return {error:"holiday" as const};
       const student = await tx.student.findFirst({ where: { id: studentId, ...(isTeacher ? { classId: { in: teacherClasses ?? [] } } : {}) }, select: { id: true, name: true, classId: true } });
       if (!student) return { error: "student" as const };
-      const where = { classId_date: { classId: student.classId, date } };
       if (action === "PRESENT") {
-        const session = await tx.attendanceSession.upsert({
-          where, update: {}, create: { classId: student.classId, date, createdAt: date }, select: { id: true },
-        });
+        const session = await ensureRegister(tx, student.classId, date);
         const attendance = await tx.attendance.upsert({
           where: { sessionId_studentId: { sessionId: session.id, studentId } },
           create: { sessionId: session.id, studentId, status: "PRESENT" },
@@ -182,7 +217,8 @@ router.put("/manual/:studentId", auth, async (req: AuthRequest, res: Response) =
       const record = await applyAfternoonMark(tx, student.classId, studentId, date, action === "PM_ABSENT" ? "ABSENT" : "PRESENT");
       if (!record) return { error: "notPresent" as const };
       return { student, morningStatus: record.status, afternoonStatus: record.afternoonStatus ?? record.status };
-    }, { isolationLevel: "Serializable" });
+    }, { isolationLevel: "ReadCommitted" });
+    if (result.error === "holiday") return res.status(409).json({message:"School holiday."});
     if (result.error === "student") return res.status(404).json({ message: "Student not found." });
     if (result.error === "notPresent") return res.status(409).json({ message: "A departure can only be recorded for a student who attended today." });
     await logAudit({ req, action: "MANUAL_STUDENT_ATTENDANCE", tag: "ATTENDANCE", entityType: "Student", entityId: studentId,
@@ -213,7 +249,8 @@ router.put("/afternoon/:studentId", auth, async (req: AuthRequest, res: Response
     const teacherClassIds = await assignedTeacherClassIds(req);
     const student = await prisma.student.findFirst({ where: { id: studentId, ...(req.user.role === "TEACHER" ? { classId: { in: teacherClassIds || [] } } : {}) }, select: { id: true, name: true, classId: true } });
     if (!student) return res.status(403).json({ message: "Student is not in an assigned class" });
-    const updated = await prisma.$transaction(tx => applyAfternoonMark(tx, student.classId, studentId, date, status));
+    const updated = await prisma.$transaction(async tx => await registerAllowed(tx,date)
+      ? applyAfternoonMark(tx, student.classId, studentId, date, status) : null);
     if (!updated) return res.status(409).json({ message: "A departure can only be recorded for a student who attended today." });
     await logAudit({ req, action: "UPDATE_AFTERNOON_ATTENDANCE", tag: "ATTENDANCE", details: `${student.name} (${studentId}) marked ${status.toLowerCase()} for the afternoon of ${today}. Morning attendance remains ${updated.status.toLowerCase()}.`, entityType: "Student", entityId: studentId });
     return res.json({ message: status === "ABSENT" ? "Afternoon marked absent" : "Afternoon marked present", data: { studentId, date: today, morning: updated.status, afternoon: status, dailyStatus: dailyAttendance(updated.status, status) } });
@@ -224,6 +261,7 @@ router.put("/afternoon/:studentId", auth, async (req: AuthRequest, res: Response
 });
 
 router.get("/analytics", auth, async (req: AuthRequest, res: Response) => {
+  res.set("Cache-Control", "private, no-store");
   try {
     if (!isStaffRole(req.user.role)) return res.status(403).json({ message: "Only school staff can view attendance" });
     const now = new Date();
@@ -237,6 +275,9 @@ router.get("/analytics", auth, async (req: AuthRequest, res: Response) => {
     const windows = attendanceWindows(dateKey);
     const timing = { ...windows, morningClosed: now >= windows.morningClosesAt, cutoffAt: windows.morningClosesAt.toISOString(), serverNow: now.toISOString(),
       window: dateKey === today ? await getAttendanceWindow(now) : null };
+    const holiday = timing.window ? ("holiday" in timing.window ? timing.window.holiday : null) : await holidayReason(date);
+    if (holiday) return res.json({data:{...timing,holiday,schoolDayStarted:false,total:0,present:0,absent:0,unmarked:0,
+      afternoonPresent:0,fullDays:0,fullDayAbsent:0,halfDays:0,equivalentPresent:0,students:[]}});
     const teacherClassIds = await assignedTeacherClassIds(req);
     if (req.user.role === "TEACHER" && !teacherClassIds?.length) {
       return res.json({ message: "Attendance analytics fetched", data: { ...timing, schoolDayStarted: false, total: 0, present: 0, absent: 0, unmarked: 0, halfDays: 0, students: [] } });

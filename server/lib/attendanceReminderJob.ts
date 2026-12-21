@@ -1,3 +1,5 @@
+import { holidayReason } from "./schoolHoliday";
+import { attendanceDay, schoolDate } from "./attendanceCutoff";
 import prisma from "../prisma/client";
 import { sendAttendanceReminder } from "./attendanceReminderDelivery";
 import { dueScheduledReminders, type ReminderEvent } from "./attendanceReminderSchedule";
@@ -12,6 +14,7 @@ export async function runAttendanceReminderJob(
   await enqueueAttendanceReminders(prisma, scheduled);
   const pending = await pendingAttendanceReminders(prisma, now);
   for (const event of pending) {
+    if (await holidayReason(attendanceDay(schoolDate(event.dueAt)))) continue;
     const at = clock();
     // Durable claim before contacting either provider: restarts and concurrent replicas cannot resend it.
     if (!await claimAttendanceReminder(prisma, event.id, at)) continue;
