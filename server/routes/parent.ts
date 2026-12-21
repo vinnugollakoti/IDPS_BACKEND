@@ -1,3 +1,4 @@
+import { pdfReceipt } from "../lib/parentReceipt";
 import { storedReportCards } from "../utils/storedReportCards";
 import { isBusTripStale } from "../lib/busTripFreshness";
 import { reportCardDocument } from "../utils/reportCardDocument";
@@ -100,7 +101,7 @@ router.get("/attendance/:studentId", async (req: AuthRequest, res: Response) => 
     }
     if (start <= day(today) && day(today) < end) await finalizeTodayAttendance(now);
     const sessions = await prisma.attendanceSession.findMany({ where: { classId: linked.student.classId, date: { gte: start, lt: end, lte: day(today) } }, orderBy: { date: "asc" }, include: { attendances: { where: { studentId }, select: { status: true, afternoonStatus: true } } } });
-    const records = sessions.filter(session => session.attendances.length > 0 || session.date < day(today))
+    const records = sessions.filter(session => session.date.getUTCDay() !== 0 && (session.attendances.length > 0 || session.date < day(today)))
       .map(session => { const morning = session.attendances[0]?.status ?? "ABSENT"; const afternoon = session.attendances[0]?.afternoonStatus ?? morning; return { date: session.date.toISOString().slice(0, 10), status: dailyAttendance(morning, afternoon), morningStatus: morning, afternoonStatus: afternoon }; });
     const present = records.filter(item => item.status === "PRESENT").length;
     const halfDays = records.filter(item => item.status === "HALF_DAY").length;
@@ -193,23 +194,13 @@ router.get("/fees/:studentId", async (req: AuthRequest, res: Response) => {
   } catch (error) { console.error("GET /parent/fees", error); return res.status(500).json({ message: "Could not fetch student fee details" }); }
 });
 
-function pdfReceipt(lines: string[]) {
-  const escape = (value: string) => value.normalize("NFKD").replace(/[^\x20-\x7E]/g, "?").replace(/[\\()]/g, "\\$&");
-  const stream = lines.map((line, index) => `BT /F1 ${index === 0 ? 18 : 11} Tf 50 ${760 - index * 25} Td (${escape(line)}) Tj ET`).join("\n");
-  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", `<< /Length ${Buffer.byteLength(stream, "ascii")} >>\nstream\n${stream}\nendstream`];
-  let pdf = "%PDF-1.4\n"; const offsets = [0];
-  objects.forEach((object, index) => { offsets.push(Buffer.byteLength(pdf, "ascii")); pdf += `${index + 1} 0 obj\n${object}\nendobj\n`; });
-  const xref = Buffer.byteLength(pdf, "ascii"); pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n` + offsets.slice(1).map(offset => `${String(offset).padStart(10, "0")} 00000 n \n`).join("") + `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
-  return Buffer.from(pdf, "ascii");
-}
-
 router.get("/fees/:studentId/receipts/:paymentId", async (req: AuthRequest, res: Response) => {
   try {
     const studentId = Number(req.params.studentId); const paymentId = Number(req.params.paymentId); const linked = await getLinkedStudent(req, studentId);
     if (!linked) return res.status(403).json({ message: "Student is not linked to this parent account" });
     const payment = await prisma.payment.findFirst({ where: { id: paymentId, status: "SUCCESS", fee: { studentId } }, include: { fee: true } });
     if (!payment) return res.status(404).json({ message: "A verified receipt was not found" });
-    const pdf = pdfReceipt(["IDPS KOVVUR - FEE RECEIPT", `Student: ${linked.student.name}`, `Fee: ${payment.fee.title || payment.fee.type}`, `Academic year: ${payment.fee.academicYear}`, `Amount paid: INR ${Number(payment.amount).toFixed(2)}`, `Payment method: ${payment.method}`, `Payment date: ${payment.createdAt.toISOString().slice(0, 10)}`, `Receipt reference: IDPS-${payment.id}`]);
+    const pdf = await pdfReceipt(["IDPS KOVVUR - FEE RECEIPT", `Student: ${linked.student.name}`, `Fee: ${payment.fee.title || payment.fee.type}`, `Academic year: ${payment.fee.academicYear}`, `Amount paid: ₹${Number(payment.amount).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})}`, `Payment method: ${payment.method}`, `Payment date: ${payment.createdAt.toISOString().slice(0, 10)}`, `Receipt reference: IDPS-${payment.id}`]);
     res.setHeader("Content-Type", "application/pdf"); res.setHeader("Content-Disposition", `attachment; filename="IDPS-receipt-${payment.id}.pdf"`); res.setHeader("Content-Length", pdf.length);
     return res.send(pdf);
   } catch (error) { console.error("GET fee receipt", error); return res.status(500).json({ message: "Could not prepare fee receipt" }); }

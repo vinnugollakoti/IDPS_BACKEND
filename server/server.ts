@@ -26,6 +26,7 @@ import ParentRouter from "./routes/parent"
 import DriverTripsRouter from "./routes/driverTrips"
 import BusesRouter from "./routes/buses"
 import prisma from "./prisma/client";
+import { startHolidayDispatch } from "./lib/schoolHoliday";
 import { scheduleAttendanceFinalization } from "./lib/finalizeAttendance";
 import { scheduleAttendanceReminders } from "./lib/attendanceReminderJob";
 import { serverCache } from "./utils/cache";
@@ -271,6 +272,7 @@ const server = app.listen(port, () => {
     console.log(`Your server is running on port ${port}`);
     scheduleAttendanceFinalization();
     scheduleAttendanceReminders();
+    startHolidayDispatch();
 });
 
 // ─── OOM Prevention Watchdog ──────────────────────────────────────────────────

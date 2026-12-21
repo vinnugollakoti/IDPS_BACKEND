@@ -1,3 +1,4 @@
+import { registerAllowed } from "./schoolHoliday";
 import prisma from "../prisma/client";
 import { attendanceDay, morningClosed, nextMorningCutoff, schoolDate } from "./attendanceCutoff";
 
@@ -11,7 +12,11 @@ async function insertDaySessions(db: Pick<typeof prisma, "$executeRaw">, date: D
   `;
 }
 
-export const openSchoolAttendanceDay = (date: Date) => insertDaySessions(prisma, date);
+export const openSchoolAttendanceDay = (date: Date) => prisma.$transaction(async tx => {
+  if (!await registerAllowed(tx,date)) return false;
+  await insertDaySessions(tx,date);
+  return true;
+});
 
 let lastFinalized = "";
 let inFlight: { key: string; task: Promise<boolean> } | undefined;
@@ -23,7 +28,7 @@ export async function finalizeTodayAttendance(now = new Date()): Promise<boolean
   if (inFlight?.key === key) return inFlight.task;
   const date = attendanceDay(key);
   const task = prisma.$transaction(async tx => {
-    // No calendar is configured: a scan or an office-opened register confirms a school day.
+    if (!await registerAllowed(tx,date)) return false;
     if (!await tx.attendanceSession.findFirst({ where: { date }, select: { id: true } })) return false;
     await insertDaySessions(tx, date);
     // Do not overwrite a morning mark or an afternoon correction, including concurrent scans.

@@ -376,6 +376,17 @@ enum AttendancePeriod {
   PM
 }
 
+model SchoolHoliday {
+  date DateTime @id @db.Date
+  reason String
+  createdById Int
+  createdAt DateTime @default(now())
+  broadcastId Int @unique
+  claimedAt DateTime?
+  accepted Int?
+  failed Int?
+}
+
 model AttendanceWindowOverride {
   date       DateTime         @id @db.Date
   period     AttendancePeriod
