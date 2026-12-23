@@ -1,6 +1,6 @@
 import "dotenv/config";
 import { isIP } from "node:net";
-import { gatewayRequest, GatewayError, keys, identifier, istDate, returnUrl, additionalInfo } from "../lib/billdeskGateway";
+import { gatewayRequest, GatewayError, keys, identifier, istDate, returnUrl, additionalInfo, checkoutAcceptHeader } from "../lib/billdeskGateway";
 
 // Run from the actual API server so the request uses its outbound IP.
 // Creates a ₹1 UAT order without opening checkout or changing the fee ledger.
@@ -15,7 +15,7 @@ async function check() {
       order_date: istDate(new Date()),
       device: { init_channel: "internet", ip,
         user_agent: "Mozilla/5.0 IDPS UAT integration check",
-        accept_header: "text/html,application/json" },
+        accept_header: checkoutAcceptHeader },
     });
     const ready = result.objectid === "order" && result.orderid === orderid &&
       result.mercid === keys().merchant && result.status === "ACTIVE" &&

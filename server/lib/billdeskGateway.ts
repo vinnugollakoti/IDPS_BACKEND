@@ -9,6 +9,8 @@ import {
 
 export const gateway = "https://uat1.billdesk.com/u2";
 export const hosted = gateway + "/web/v1_2/embeddedsdk";
+// The hosted checkout renders HTML, regardless of the parent API client's Accept header.
+export const checkoutAcceptHeader = "text/html";
 export const apiOrigin = "https://api.idpskovvur.com";
 export const identifier = () => randomBytes(16).toString("hex");
 export const istDate = (date: Date) =>

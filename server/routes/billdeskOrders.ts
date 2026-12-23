@@ -6,7 +6,7 @@ import { Prisma } from "../generated/prisma/client";
 import db from "../prisma/client";
 import { auth, AuthRequest } from "../middleware/auth";
 import {
-  apiOrigin, additionalInfo, returnUrl,
+  apiOrigin, additionalInfo, checkoutAcceptHeader, returnUrl,
   gatewayRequest,
   GatewayError,
   hosted,
@@ -248,10 +248,7 @@ router.post(path, async (req: AuthRequest, res) => {
           init_channel: req.body.channel === "app" ? "app" : "internet",
           ip,
           user_agent: (req.get("user-agent") || "IDPS Parent").slice(0, 2048),
-          accept_header: (req.get("accept") || "application/json").slice(
-            0,
-            255,
-          ),
+          accept_header: checkoutAcceptHeader,
         },
       },
       trace,

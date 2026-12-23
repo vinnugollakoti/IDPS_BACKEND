@@ -68,6 +68,8 @@ async function run() {
     traces.add(trace);
     wire.set(trace, String(opts?.body));
     if (String(url).endsWith("orders/create")) {
+      assert.equal(payload.device.accept_header, "text/html");
+      assert.equal(headers.get("Accept"), "application/jose");
       assert.equal(payload.ru, returnUrl);
       assert.equal(new URL(payload.ru).search, "");
       assert.match(payload.amount, /^\d+\.\d{2}$/);
@@ -173,13 +175,14 @@ async function run() {
     const path = local + "/students/" + st.id + "/fees/" + f.id;
     const headers = {
       Authorization: "Bearer " + generateToken(p.id, "PARENT"),
+      Accept: "application/json",
       "Content-Type": "application/json",
     };
-    const order = (amount: string) =>
+    const order = (amount: string, channel: "app" | "web" | "popup" = "web") =>
       fetch(path, {
         method: "POST",
         headers,
-        body: JSON.stringify({ amount }),
+        body: JSON.stringify({ amount, channel }),
       });
     process.env.BILLDESK_UAT_PARENT_IDS = "";
     assert.equal((await order("10")).status, 503);
@@ -250,7 +253,7 @@ async function run() {
       (await (await fetch(path, { headers })).json()).reason,
       "Bank declined test",
     );
-    assert.equal((await order("20")).status, 201);
+    assert.equal((await order("20", "popup")).status, 201);
     assert.equal((await notify()).status, 200);
     assert.equal((await notify()).status, 200);
     tx.auth_status = "0002";
