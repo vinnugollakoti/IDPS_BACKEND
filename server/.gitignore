@@ -7,3 +7,4 @@ node_modules
 
 errorcodes.md
 .env.example
+/evidence.txt
