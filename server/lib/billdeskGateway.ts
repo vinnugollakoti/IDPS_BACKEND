@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import db from "../prisma/client";
+import { randomBytes, hkdfSync } from "node:crypto";
 import {
   CompactEncrypt,
   CompactSign,
@@ -56,7 +57,19 @@ export async function seal(data: object) {
     .sign(k.signing);
 }
 
-export async function unseal(compact: string, allowSignedJson = false) {
+// Capture the wire value before parsing. The archive key is separate from JOSE
+// transport keys; retain the UAT encryption secret until evidence is exported.
+const archiveKey = () => new Uint8Array(hkdfSync("sha256", keys().encryption, "", "idps-billdesk-uat-archive-v1", 32));
+export const archive = (raw: string) => new CompactEncrypt(Buffer.from(raw))
+  .setProtectedHeader({ alg: "dir", enc: "A256GCM" }).encrypt(archiveKey());
+export async function readArchive(value: string) {
+  const { plaintext } = await compactDecrypt(value, archiveKey(), {
+    keyManagementAlgorithms: ["dir"], contentEncryptionAlgorithms: ["A256GCM"],
+  });
+  return new TextDecoder().decode(plaintext);
+}
+
+export async function verifiedText(compact: string, allowSignedJson = false) {
   const k = keys();
   const outer = await compactVerify(compact, k.signing, {
     algorithms: ["HS256"],
@@ -71,7 +84,7 @@ export async function unseal(compact: string, allowSignedJson = false) {
   if (allowSignedJson && verifiedPayload.trimStart().startsWith("{")) {
     const event = JSON.parse(verifiedPayload);
     if (event?.objectid !== "transaction") throw new Error("Invalid transaction response");
-    return event;
+    return verifiedPayload;
   }
   const inner = await compactDecrypt(outer.payload, k.encryption, {
     keyManagementAlgorithms: ["dir"],
@@ -82,15 +95,34 @@ export async function unseal(compact: string, allowSignedJson = false) {
     inner.protectedHeader.kid !== k.encryptionId
   )
     throw new Error("Invalid recipient");
-  return JSON.parse(new TextDecoder().decode(inner.plaintext));
+  return new TextDecoder().decode(inner.plaintext);
 }
 
+export async function unseal(compact: string, allowSignedJson = false) {
+  return JSON.parse(await verifiedText(compact, allowSignedJson));
+}
+
+export const returnUrl = apiOrigin + "/payments/billdesk/return";
+export function additionalInfo(purpose: string, year: string, channel: string) {
+  const clean = (value: string) => value.replace(/[^A-Za-z0-9@,.?]/g, "").slice(0, 50) || "NA";
+  return {
+    additional_info1: "SchoolFees", additional_info2: "IDPSKovvur", additional_info3: clean(channel),
+    additional_info4: clean(purpose), additional_info5: clean(year), additional_info6: "NA", additional_info7: "NA",
+  };
+}
+export const retrievePayload = (mercid: string, orderid: string) => ({mercid, orderid, refund_details: true});
+
 export async function gatewayRequest(
-  path: string,
-  payload: object,
+  path: "orders/create" | "transactions/get" | "refunds/create",
+  payload: { orderid: string; [key: string]: unknown },
   trace = identifier(),
   time = timestamp(new Date()),
 ) {
+  if (!/^[a-zA-Z0-9]{1,35}$/.test(trace) || !/^[a-zA-Z0-9]{1,120}$/.test(payload.orderid)) throw new Error("Invalid BillDesk reference");
+  const encoded = await seal(payload);
+  await db.billDeskExchange.create({data: {
+    id: trace, orderId: payload.orderid, source: path, requestTime: time, requestBody: await archive(encoded),
+  }});
   const res = await fetch(gateway + "/payments/ve1_2/" + path, {
     method: "POST",
     redirect: "error",
@@ -101,10 +133,13 @@ export async function gatewayRequest(
       "BD-Traceid": trace,
       "BD-Timestamp": time,
     },
-    body: await seal(payload),
+    body: encoded,
   });
   console.info("BillDesk UAT", { path, trace, time, status: res.status });
   const body = await res.text();
+  await db.billDeskExchange.update({where: {id: trace}, data: {
+    responseBody: await archive(body), httpStatus: res.status,
+  }});
   // BillDesk can reject a request before it can produce a JOSE response.
   // A plain error may reject an order, but can never confirm a payment.
   const jsonRejection = [400,422].includes(res.status) &&
@@ -116,12 +151,6 @@ export async function gatewayRequest(
       String(data.error_type || "gateway_error"),
       typeof data.error_code === "string" ? data.error_code : undefined,
     );
-  if(path === "transactions/get") {
-    console.info("BillDesk verified transaction",{
-      orderId:data.orderid,authStatus:data.auth_status,
-      errorCode:data.transaction_error_code,errorDescription:data.transaction_error_desc
-    });
-  }
   return data;
 }
 export class GatewayError extends Error {

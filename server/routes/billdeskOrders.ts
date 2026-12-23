@@ -1,4 +1,4 @@
-import { returnUrl } from "../lib/billdeskReturnState";
+import { returnCookie } from "../lib/billdeskReturnState";
 import express from "express";
 import { createHmac, createHash, randomBytes } from "node:crypto";
 import { isIP } from "node:net";
@@ -6,7 +6,7 @@ import { Prisma } from "../generated/prisma/client";
 import db from "../prisma/client";
 import { auth, AuthRequest } from "../middleware/auth";
 import {
-  apiOrigin,
+  apiOrigin, additionalInfo, returnUrl,
   gatewayRequest,
   GatewayError,
   hosted,
@@ -46,7 +46,7 @@ router.get("/checkout/:token", async (req, res) => {
   const row = await db.$transaction(async (tx) => {
     const candidate = await tx.billDeskUatOrder.findFirst({
       where,
-      select: { id: true, checkoutData: true },
+      select: { id: true, checkoutData: true, channel: true, feeId: true, studentId: true },
     });
     if (!candidate) return null;
     const claim = await tx.billDeskUatOrder.updateMany({
@@ -61,6 +61,10 @@ router.get("/checkout/:token", async (req, res) => {
       .send(
         "This checkout link has expired or has already been opened. Return to School fees to check the payment.",
       );
+  res.cookie("idps_bd", returnCookie({
+    orderId: row.id, studentId: row.studentId, feeId: row.feeId,
+    channel: row.channel === "app" ? "app" : row.channel === "popup" ? "popup" : "web",
+  }), { httpOnly: true, secure: true, sameSite: "none", maxAge: 30 * 60_000, path: "/payments/billdesk/return" });
   const fields = row.checkoutData as {
     merchantid: string;
     bdorderid: string;
@@ -113,6 +117,8 @@ router.use(path, async (req: AuthRequest, res, next) => {
     include: { payments: { where: { status: "SUCCESS" } } },
   });
   if (!fee) return res.sendStatus(404);
+  res.locals.purpose = fee.title?.trim() || fee.type || "School fees";
+  res.locals.year = fee.academicYear;
   res.locals.due = fee.payments.reduce(
     (balance, p) => balance.minus(p.amount),
     fee.total,
@@ -126,14 +132,24 @@ router.get(path, async (req: AuthRequest, res) => {
       where: { reservedFeeId: feeId, merchantId: keys().merchant },
     })) ??
     (await db.billDeskUatOrder.findFirst({
-      where: { feeId: Number(req.params.feeId), merchantId: keys().merchant },
+      where: { feeId, merchantId: keys().merchant, parentUserId: Number(req.user.userId) },
       orderBy: { createdAt: "desc" },
     }));
+  if (row && row.parentUserId !== Number(req.user.userId)) {
+    return res.json({ enabled: true, status: "PENDING", reason: "Another guardian has started this payment. Please wait for confirmation." });
+  }
   return res.json({
     enabled: true,
     status: row?.status,
     reason: row?.reason,
-    amount: row?.amount,
+    amount: row?.amount.toFixed(2),
+    acknowledgement: row?.authStatus && row.transactionId ? {
+      orderId: row.id, reference: row.transactionId, purpose: row.purpose, amount: row.amount.toFixed(2),
+      transactionDate: row.transactionDate ? istDate(row.transactionDate) : null,
+      status: row.authStatus === "0300" ? "Success" : row.authStatus === "0399" ? "Failure" : "Pending",
+      description: row.authStatus === "0399" ? row.errorDescription : undefined,
+      confirmed: row.status === "SUCCESS" && row.authStatus === "0300" && !!row.webhookConfirmedAt,
+    } : undefined,
     checkoutUrl:
       row?.checkoutHash &&
       row.checkoutUntil &&
@@ -149,6 +165,7 @@ router.post(path, async (req: AuthRequest, res) => {
     const order = await db.billDeskUatOrder.findFirst({
       where: {
         feeId: Number(req.params.feeId),
+        parentUserId: Number(req.user.userId),
         reservedFeeId: Number(req.params.feeId),
         merchantId: keys().merchant,
         status: { in: ["PENDING", "CANCEL_REQUESTED"] },
@@ -158,7 +175,7 @@ router.post(path, async (req: AuthRequest, res) => {
     if (order) {
       if (req.body.action === "cancel")
         await db.billDeskUatOrder.updateMany({
-          where: { id: order.id, status: "PENDING" },
+          where: { id: order.id, status: "PENDING", authStatus: null },
           data: {
             status: "CANCEL_REQUESTED",
             nextCheck: new Date(),
@@ -175,6 +192,7 @@ router.post(path, async (req: AuthRequest, res) => {
     return res
       .status(400)
       .json({ message: "Enter an amount within the outstanding balance." });
+  const channel = req.body.channel === "app" ? "app" : req.body.channel === "popup" ? "popup" : "web";
   const merchant = keys().merchant,
     id = identifier(),
     trace = identifier(),
@@ -187,6 +205,7 @@ router.post(path, async (req: AuthRequest, res) => {
     await db.billDeskUatOrder.create({
       data: {
         id,
+        channel, purpose: res.locals.purpose,
         traceId: trace,
         requestTime: time,
         merchantId: merchant,
@@ -221,12 +240,8 @@ router.post(path, async (req: AuthRequest, res) => {
         orderid: id,
         amount: Number(amount).toFixed(2),
         currency: "356",
-        ru: returnUrl({
-          orderId: id,
-          studentId: Number(req.params.studentId),
-          feeId,
-          channel: req.body.channel === "app" ? "app" : req.body.channel === "popup" ? "popup" : "web",
-        }),
+        ru: returnUrl,
+        additional_info: additionalInfo(res.locals.purpose, res.locals.year, channel),
         itemcode: "DIRECT",
         order_date: istDate(now),
         device: {

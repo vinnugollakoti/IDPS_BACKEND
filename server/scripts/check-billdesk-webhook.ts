@@ -11,6 +11,13 @@ async function main() {
   assert.equal(await db.billDeskWebhookEvent.count(),0);
   const signing=randomBytes(32).toString("hex"), encryption=randomBytes(16).toString("hex");
   Object.assign(process.env,{BILLDESK_MERCHANT_ID:"merchant",BILLDESK_CLIENT_ID:"client",BILLDESK_SIGNING_KEY_ID:"sig",BILLDESK_SIGNING_KEY:signing,BILLDESK_ENCRYPTION_KEY_ID:"enc",BILLDESK_ENCRYPTION_KEY:encryption});
+  const group = await db.class.create({data:{name:"Webhook test",section:"Test"}});
+  const child = await db.student.create({data:{name:"Test",gender:"MALE",classId:group.id}});
+  const fee = await db.fee.create({data:{studentId:child.id,academicYear:"test",total:"400.50"}});
+  await db.billDeskUatOrder.create({data:{
+    id:"one",traceId:"onlyLocal",requestTime:"20261223100000",merchantId:"merchant",
+    feeId:fee.id,reservedFeeId:fee.id,studentId:child.id,parentUserId:1,amount:"400.50",
+  }});
   const app=express(); app.use("/payments/billdesk/webhook",router);
   const server=app.listen(0,"127.0.0.1"); await new Promise(r=>server.once("listening",r));
   async function sign(status:string){
@@ -27,6 +34,7 @@ async function main() {
     assert.equal(await post("invalid"),401);
     assert.equal(await post("{}","application/json"),415);
     assert.equal(await db.billDeskWebhookEvent.count(),2);
+    assert.equal((await db.billDeskUatOrder.findUniqueOrThrow({where:{id:"one"}})).status,"SUCCESS");
     console.log("BillDesk webhook checks passed");
   } finally { server.close(); }
 }

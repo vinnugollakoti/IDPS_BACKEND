@@ -1,79 +1,51 @@
-# BillDesk fee checkout in UAT
+# BillDesk UAT readiness report — 23 December 2026
 
-Parents start in School fees, select a child's outstanding fee, edit the amount, and open BillDesk. The Expo app opens the system browser. The PWA uses the current browser window. Return to School fees and open that fee to refresh its payment status. Both clients call the primary API. A successful simulation is recorded in `BillDeskUatOrder` and leaves the school fee ledger and receipts unchanged.
+**Not a production sign-off.** Local checks use a disposable PostgreSQL database and a simulated BillDesk gateway. No production fee payments or tax receipts are issued in UAT. Never submit simulated messages or screenshots as bank evidence.
 
-## Merchant endpoints
+## Answers to BillDesk
 
-| Purpose | Address |
-| --- | --- |
-| Parent payment start page | Deployed parent PWA origin followed by `/payments/start` |
-| Transaction notifications | `POST https://api.idpskovvur.com/payments/billdesk/webhook` |
-| Browser return supplied as Create Order parameter `ru` | `https://api.idpskovvur.com/payments/billdesk/return` |
-| BillDesk hosted UAT checkout | `POST https://uat1.billdesk.com/u2/web/v1_2/embeddedsdk` |
+These answers refer to the revised UAT implementation, not a deployed service. Do not send a final YES for item 4 or certify UAT until the provider has actually delivered both outcomes. Items 8 and 10 also require acceptance by the merchant's configured gateway.
 
-## Enable a controlled test
+| # | Implemented | Verification |
+|---|---|---|
+| 1 | YES | Provider JOSE signature and client/key identity checked before using auth_status. Merchant, order, amount and INR currency must match. |
+| 2 | YES (UAT) | Only a matching webhook with auth_status 0300 can issue the test payment receipt. Failure and pending show acknowledgements only. No real ledger credit or school fee receipt. |
+| 3 | YES | Scheduled and parent-requested Retrieve Transaction calls check status by mercid, orderid and boolean refund_details: true. |
+| 4 | NO (live delivery unverified) | Server route implemented. Only verified webhook success can confirm an order. RU form POST restores navigation and stores evidence; it cannot post, release funds or trigger a refund. Confirm BillDesk registered the exact webhook and observe delivery on AWS. |
+| 5 | YES (new traffic) | Store untouched encoded requests and responses encrypted in BillDeskExchange with source, order, API trace and timestamp. Never reconstruct a signed message. Historical messages cannot be recovered. |
+| 6 | YES | SchoolFees, IDPSKovvur and client channel always populated. Fee purpose and year included where available. |
+| 7 | YES | Exactly additional_info1 through additional_info7 in additional_info. NA fallback. |
+| 8 | YES (local) | Key spelling and casing follow the Create Order and Retrieve references. Validate against live UAT too. |
+| 9 | YES | Fresh 128-bit random alphanumeric IDs, unique database keys for order and request trace. Separate stable business reference for refunds. |
+| 10 | YES (local) | Required merchant, order, time, currency, amount, RU, item, device and trace data included. Confirm merchant-specific requirements in UAT. |
+| 11 | YES | INR amount formatted with two fractional digits. |
+| 12 | YES | Additional info strips everything except ASCII letters, digits and @ , . ?; an empty result becomes NA. |
+| 13 | YES | Static RU and webhook, no query strings. App navigation happens separately after the form POST. |
 
-1. Deploy the backend with its generated Prisma client and both parent clients. The database requires the webhook inbox and UAT order migrations.
-2. Configure the backend secret environment with the issued `BILLDESK_MERCHANT_ID`, `BILLDESK_CLIENT_ID`, `BILLDESK_ENCRYPTION_KEY_ID`, `BILLDESK_ENCRYPTION_KEY`, `BILLDESK_SIGNING_KEY_ID` and `BILLDESK_SIGNING_KEY`. Use the raw key material for the symmetric JOSE profile agreed with BillDesk. Confirm the key IDs and webhook content type with the integration team.
-3. Set `BILLDESK_UAT_PARENT_IDS` to a comma-separated list of test parent **user IDs** with linked students and outstanding fees. Set `BILLDESK_UAT_ENABLED=true` and restart the backend with the refreshed environment. Keep `BILLDESK_UAT_AUTO_CANCEL=false` unless BillDesk confirms auto-cancellation of late successes for this merchant.
-4. Open School fees on each platform. Choose **Net Banking → Test Bank → Success** on the hosted page. Reopen the same fee and refresh after the next worker pass. Also exercise decline, abandoned checkout, duplicate delivery and pending-to-final transitions during certification. Record the merchant order ID, BD trace ID, request timestamp and environment for each test.
-5. Disable UAT by setting `BILLDESK_UAT_ENABLED=false` after reconciling the test orders. Production settlement requires separate merchant configuration, ledger posting and receipt issuance before launch.
+## Deployment and configuration
 
-## Reconciliation and support
+- Apply migration `20261223100000_billdesk_uat_evidence` before starting the new backend. It was applied to the configured database and the local test databases. Legacy mixed return/webhook rows are not trusted as webhooks.
+- Deploy the regenerated Prisma client and backend, redeploy the Parent PWA, and build the updated native Parent app. Retire older worker processes: old code could treat Retrieve as successful settlement.
+- Use the existing UAT secrets: BILLDESK_MERCHANT_ID, BILLDESK_CLIENT_ID, BILLDESK_ENCRYPTION_KEY_ID, BILLDESK_ENCRYPTION_KEY, BILLDESK_SIGNING_KEY_ID, BILLDESK_SIGNING_KEY and BILLDESK_RESPONSE_SIGNING_KEY_ID. Keep BILLDESK_UAT_ENABLED=true for testing and BILLDESK_UAT_PARENT_IDS limited to authorized test parent user IDs. Leave BILLDESK_UAT_AUTO_CANCEL=false unless explicitly approved. No new secret is required. Keep UAT keys available until evidence is exported. Never share the keys.
+- Confirm outbound IP allowlisting, HTTPS POST access without login or redirects, preservation of the request body, and provider registration:
+  - Browser form POST RU: https://api.idpskovvur.com/payments/billdesk/return
+  - Server webhook POST: https://api.idpskovvur.com/payments/billdesk/webhook
+- Checkout only uses https://uat1.billdesk.com/u2. Do not substitute production credentials. A separate production rollout must implement actual school-ledger posting and official receipts.
 
-The authenticated fee endpoint checks the parent–student link, fee ownership and remaining balance before reserving an order. Only one attempt can reserve a fee at a time. A short-lived single-use launch URL posts the issued hosted fields. The backend validates signed notifications and retrieves the transaction with refund details before accepting a result. A browser exit leaves the order pending.
+## Obtain the proof
 
-A worker checks due orders every 20 seconds. A launched checkout or a recent signed completion receives faster inquiries; older unresolved attempts are normally checked hourly. The default late-success policy retains the reservation, with an additional day-end check at 01:30 IST. A verified rejection releases the fee for another attempt. A late success on a released order or a success that cannot be applied to the fee enters the refund process. Under a confirmed same-day-only policy, older unresolved attempts require school review.
+1. In School fees, use an authorized parent and a linked outstanding fee. Run two **new** hosted Test Bank checkouts: one Success and one Failure. Use different order IDs. A browser close or cancelled checkout is not a bank failure.
+2. Capture each acknowledgement with the logo, Online payment, gateway reference, merchant order ID, amount, transaction status, purpose and IST date/time. Only failure should show transaction_error_desc. If a value is missing, resolve it before sending the screenshot. Do not capture private student information.
+3. Wait for the scheduled worker (20-second tick) to record matching Retrieve results. If success is reported by Retrieve but no webhook arrives, the reservation stays locked. Do not force another charge. Ask BillDesk to check webhook delivery and resend the signed event. A verified 0399 decline permits retry. An authenticated cancellation must be independently checked before release.
+4. On the authorized backend host, export the pair using `pnpm exec tsx scripts/export-billdesk-uat.ts SUCCESS_ORDER_ID FAILURE_ORDER_ID`. This requires the original UAT keys. The exporter verifies the stored messages, refuses missing or mismatched evidence and writes a private temporary evidence.txt (mode 0600). For each order it includes the original encoded and decoded Create Order, webhook, Retrieve Transaction and, when available, browser response. Both API requests include trace and timestamp.
+5. Review the file privately. It may contain customer data and hosted checkout parameters. Do not paste it in logs, tickets or source control. Send only via the provider-approved secure channel, together with screenshots and the completed checklist. Restrict access and remove the temporary export after transfer. Follow the school's retention policy for the archived data.
+6. Only after confirming those results, have the merchant acknowledge UAT satisfaction and request production credentials. No attestation has been made on the school's behalf.
 
-Monitor status, reason and next inquiry time in `BillDeskUatOrder`. Investigate review orders, repeatedly deferred queries and refunds approaching the T+1 02:00 IST exception deadline. Escalate unresolved cases to BillDesk with the API name, order reference, trace ID and IST timestamp. Collect sanitized request and response fields privately if requested. Keep keys, authorization headers and checkout tokens out of support logs.
+## Local verification
 
-## BillDesk references
+- Simulated JOSE gateway and real PostgreSQL: checkout ownership, overpayment, duplicate submission, single-use checkout, signed and tampered callbacks, correlation checks, pending and failed outcomes, webhook confirmation, late success/refund, cancellation checks and unchanged fee ledger.
+- Ledger isolation: neither RU nor Retrieve success alone may generate a receipt. A server inquiry can report gateway success while the UAT order waits for webhook confirmation.
+- UAT archive test: original API request and return payload round-trip, private evidence export and rejection of a wrong outcome.
+- Parent app: TypeScript and Android Metro export. Parent PWA: TypeScript and production build. These do not replace device tests or gateway screenshots.
 
-- [Authentication and endpoints](https://docs.billdesk.io/reference/authentications-and-endpoints)
-- [Create Order](https://docs.billdesk.io/reference/createorder)
-- [Retrieve Transaction](https://docs.billdesk.io/reference/post-payments-v1_2-transactions-get)
-- [Create Refund](https://docs.billdesk.io/reference/createrefund)
-- [Error handling](https://docs.billdesk.io/reference/handling-errors)
-
-
-## Merchant configuration received on 9 December 2026
-
-Local backend configuration now uses merchant `BDUATK1045` and client `bduatk1045sj`. The request signing and encryption key IDs use the issued key ID. The verified BillDesk response uses signing key ID `HMAC`, configured through `BILLDESK_RESPONSE_SIGNING_KEY_ID`. The signature is still verified with the merchant signing secret before payload decryption.
-
-UAT is enabled locally only for parent user ID `252`, registered as `vinnu.learn@gmail.com`. Both parent clients open the hosted test bank flow. Pending orders refresh their stored server status every five seconds while the app is active. Simulator-only checkout controls have been removed.
-
-A direct request from the development machine received a cryptographically verified HTTP 401 with code `GNAUE0006`, indicating an unauthorized source IP. Confirm the AWS instance's actual outbound IPv4 with `curl -4fsS https://checkip.amazonaws.com`, run on the instance, and have BillDesk allowlist that address.
-
-Deploy the updated backend code and securely copy the BILLDESK settings from the local backend environment into the instance's environment. Include the response signing key ID and UAT parent allowlist. Restart the PM2 process with its updated environment. The local environment file is excluded from Git.
-
-On the AWS instance, from the backend server directory, run `./node_modules/.bin/tsx scripts/check-billdesk-uat.ts`. This creates a ₹1 UAT order and verifies its response without changing a student's fees. It does not complete bank authorization.
-
-After the check passes, sign in as the test parent, open School fees, choose an outstanding fee and an amount, then select Open BillDesk test checkout. Choose Net Banking, Test Bank, and the desired result. Return to School fees to view the verified status. Confirm webhook delivery and retrieval on the deployed API before recording certification as complete.
-
-The merchant secrets are stored only in the backend environment. UAT results stay in `BillDeskUatOrder`. Activation of real fee settlement and receipts requires a production merchant rollout.
-
-
-## Automatic return and cancellation
-
-New orders bind their order ID, child ID, fee ID and client type into an HMAC-protected return URL. The backend verifies returned transaction signatures, immediately retrieves status and redirects web payments to https://parent.idpskovvur.com/payments/start. The child and selected fee are restored after parent authorization. Script-opened PWA checkout windows notify the original app over a same-origin BroadcastChannel and close. A same-window redirect is used if popups are blocked.
-
-Android uses expo-web-browser and the registered idpsparent scheme. Build a new Android binary after installing this update. The callback returns to idpsparent://payments/return after backend processing. The browser session then closes and payment status refreshes in the app. Cold-start returns restore the linked child and fee screen.
-
-The checkout bridge automatically submits its form with a nonce-authorized script. It contains no intermediate Continue button.
-
-A gateway terminal_state=111 or an authenticated Cancel checkout request records CANCEL_REQUESTED and initiates a retrieve request. A verified decline releases the fee immediately. A verified 404 response for a closed checkout records CANCELLED and releases the reservation. A bank-pending result continues to block duplicate payment attempts, with a clear closed-checkout message and automatic status refresh. Browser closure alone triggers status verification. Released orders remain eligible for late-success reconciliation and refund.
-
-Deploy the backend and PWA updates together and install a new Android build. Migration 20261209130000_billdesk_verification_lease serializes scheduled and interactive gateway queries across backend processes. The schema migration has been applied to the configured database, along with the previously pending additive Google identity migration.
-
-
-## Test Bank failure investigation
-
-The deployed status endpoint was checked using a temporary parent device session, which was revoked after the diagnostic. UAT was enabled for the configured parent. Three recent attempts remained pending and the notification inbox contained no events.
-
-BillDesk documents both signed JSON transaction responses and signed encrypted responses for hosted checkout. Browser returns and the webhook now accept either format after verifying HS256, the merchant client ID and the configured signing key ID. REST API responses remain encrypted-only. The webhook also accepts a signed transaction_response in form or JSON envelopes, plus raw JOSE. Unsigned transaction objects are rejected.
-
-Both verified return and webhook signals are recorded in the existing `BillDeskWebhookEvent` inbox. A matching success signal can supply the transaction ID for server-side Retrieve Transaction, but never confirms an order by itself. A valid merchant-signed return state can still trigger retrieval when the callback lacks a valid transaction signature. Repeated or concurrent callbacks do not invalidate an active verification lease. On startup the UAT worker releases only legacy reservations that are already marked successful and have a verified transaction reference; pending reservations stay locked. Parent apps can use **Check payment status** without starting a new charge.
-
-Run the read-only inspection command on the allowlisted AWS instance to obtain the actual bank status and error description. Use scripts/inspect-billdesk-uat.ts followed by the merchant order ID. It prints only transaction references, amounts, status and error information. It does not create a payment or change fee records.
-
-Do not classify a pending result as a decline. The current response from the developer machine remains HTTP 401 GNAUE0006 because its outbound IP is not allowlisted. SSH to the AWS instance timed out during this investigation.
+References: [Create Order](https://docs.billdesk.io/reference/createorder), [Retrieve Transaction](https://docs.billdesk.io/reference/post-payments-v1_2-transactions-get), [Neo hosted checkout](https://docs.billdesk.io/docs/neo-full-redirect). The merchant email specifies a JSON boolean for refund_details; the public reference labels it a string enum but describes a boolean. Validate the agreed boolean in the live UAT exchange before final acceptance.

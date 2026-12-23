@@ -35,6 +35,19 @@ registered login address or resetting a Google identity link.
   Build new native binaries; the Google SDK does not run in Expo Go.
 - Verify all six sign-ins before setting `DISABLE_EMAIL_OTP=true` on the
   backend. It disables legacy email OTP for old builds too, including the old
-  parent reviewer flow. The already-uploaded teacher APK's separate demo
-  reviewer endpoint is unchanged. The new Google-only APK has no reviewer
-  password form; update the Play Console access plan before submitting it.
+  parent reviewer flow.
+
+## Teacher Android review
+
+Deploy the server and build the updated teacher APK/AAB together. The Android
+app sends `platform: "android"` to `/auth/google`. After Google verification,
+`idpsplaystorelogin@gmail.com` receives a 12-hour read-only demo session, not a
+school account. Do not create a User/Teacher record for this address. The
+former teacher password endpoint is retired; no reviewer password hash is needed.
+
+Test on a clean Play-signed installation: choose **Sign in with Google**, select
+the review account, then open **Students Hub → Sample Student**. Verify that
+reopening the app retains the sample roster and signing out returns to Google
+sign-in. Provide reusable access instructions privately in Play Console. Resolve
+any Google sign-in challenges and verify access to all features required for
+review before submission; this workspace only demonstrates the student roster.

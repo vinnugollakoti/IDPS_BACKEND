@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { apiOrigin, keys } from "./billdeskGateway";
+import { keys } from "./billdeskGateway";
 
 type ReturnState = {
   orderId: string;
@@ -11,15 +11,9 @@ const sign = (payload: string) =>
   createHmac("sha256", keys().signing)
     .update("billdesk-return:" + payload)
     .digest("hex");
-export function returnUrl(state: ReturnState) {
+export function returnCookie(state: ReturnState) {
   const payload = Buffer.from(JSON.stringify(state)).toString("base64url");
-  return (
-    apiOrigin +
-    "/payments/billdesk/return?state=" +
-    payload +
-    "." +
-    sign(payload)
-  );
+  return payload + "." + sign(payload);
 }
 export function readReturnState(value: unknown): ReturnState | null {
   if (typeof value !== "string" || value.length > 1200) return null;

@@ -1,7 +1,7 @@
 import "dotenv/config";
-import {gatewayRequest,GatewayError,keys} from "../lib/billdeskGateway";
+import {gatewayRequest,retrievePayload,GatewayError,keys} from "../lib/billdeskGateway";
 
-// Read-only gateway lookup. Run on the allowlisted API server.
+// Read-only gateway lookup; the exchange is archived, not posted to the ledger.
 // Prints transaction diagnostics without card data, credentials or checkout tokens.
 async function inspect() {
   const orderid=process.argv[2];
@@ -9,9 +9,7 @@ async function inspect() {
     throw new Error("Pass the merchant order reference as the first argument.");
   }
   try {
-    const result=await gatewayRequest("transactions/get",{
-      mercid:keys().merchant,orderid,refund_details:"true"
-    });
+    const result=await gatewayRequest("transactions/get",retrievePayload(keys().merchant, orderid));
     if(result.mercid!==keys().merchant || result.orderid!==orderid)throw new Error("Transaction reference mismatch");
     console.log(JSON.stringify({
       orderId:result.orderid,transactionId:result.transactionid,
