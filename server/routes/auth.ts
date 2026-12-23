@@ -9,7 +9,7 @@ import { createParentDeviceSession } from "../lib/parentDeviceSession";
 import { generateToken } from "../middleware/jwt";
 import { authRateLimit } from "../middleware/authRateLimit";
 import { googleLogin, legacyOtpEnabled } from "../lib/googleLogin";
-import { issuePlayReviewSession, playReviewProfile } from "../middleware/playReview";
+import { isReservedPlayReviewEmail } from "../middleware/playReview";
 const router = express.Router();
 const limitOtpRequests = authRateLimit({ action: "otp-request", windowMs: 15 * 60_000, max: 3 });
 router.post("/google", googleLogin);
@@ -57,23 +57,6 @@ const verifyReviewerPassword = async (password: string, stored: string) => {
     return timingSafeEqual(expected, actual);
 };
 
-// Dedicated synthetic reviewer workspace. Configure on the backend only:
-// PLAY_REVIEW_EMAIL and PLAY_REVIEW_DEMO_PASSWORD_HASH (salt:hex scrypt hash).
-router.post("/play-review-login", authRateLimit({ action: "review-login", windowMs: 15 * 60 * 1000, max: 10 }), async (req: Request, res: Response) => {
-    try {
-        const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
-        const password = typeof req.body?.password === "string" ? req.body.password : "";
-        const configuredEmail = process.env.PLAY_REVIEW_EMAIL?.trim().toLowerCase();
-        const configuredHash = process.env.PLAY_REVIEW_DEMO_PASSWORD_HASH;
-        if (!configuredEmail || !configuredHash || email !== configuredEmail || !password || password.length > 256 || !await verifyReviewerPassword(password, configuredHash)) {
-            return res.status(401).json({ message: "Invalid review credentials" });
-        }
-        return res.json({ message: "Review login successful", token: issuePlayReviewSession(), user: playReviewProfile() });
-    } catch {
-        return res.status(401).json({ message: "Invalid review credentials" });
-    }
-});
-
 router.post("/login", legacyOtpEnabled, limitOtpRequests, async( req: Request, res: Response) => {
     try {
 
@@ -82,6 +65,7 @@ router.post("/login", legacyOtpEnabled, limitOtpRequests, async( req: Request, r
         if (!email) {
             return res.status(400).json({message: "Email required"});
         }
+        if (isReservedPlayReviewEmail(email)) return res.status(403).json({message: "Use Sign in with Google in the Android teacher app."});
 
         const user = await prisma.user.findUnique({
             where: {email}
@@ -172,6 +156,7 @@ router.post("/parent/email-otp/verify", legacyOtpEnabled, authRateLimit({ action
 router.post("/otp-verify", legacyOtpEnabled, authRateLimit({ action: "otp-verify", windowMs: 10 * 60 * 1000, max: 10 }), async(req: Request, res: Response) => {
     try {
         const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+        if (isReservedPlayReviewEmail(email)) return res.status(403).json({message: "Use Sign in with Google in the Android teacher app."});
         const otp = typeof req.body?.otp === "string" ? req.body.otp.trim() : "";
         
         const user = await prisma.user.findUnique({

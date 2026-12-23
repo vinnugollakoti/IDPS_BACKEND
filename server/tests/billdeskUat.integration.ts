@@ -1,7 +1,7 @@
 // Run against a disposable local PostgreSQL database with the schema applied.
 import { CompactSign, compactVerify } from "jose";
 import {
-  returnUrl,
+  returnCookie,
   readReturnState,
   appReturnUrl,
 } from "../lib/billdeskReturnState";
@@ -13,7 +13,7 @@ import orders from "../routes/billdeskOrders";
 import webhook from "../routes/billdesk";
 import returns from "../routes/billdeskReturn";
 import { checkDueOrders } from "../lib/billdeskReconcile";
-import { gateway, seal, unseal } from "../lib/billdeskGateway";
+import { gateway, seal, unseal, readArchive, returnUrl } from "../lib/billdeskGateway";
 import { generateToken } from "../middleware/jwt";
 
 async function run() {
@@ -40,7 +40,8 @@ async function run() {
   let missingTransaction = false;
   let rejectOrder = false;
   let callbackDuringRetrieve = false;
-  let lookupByTransactionId = 0;
+  const traces = new Set<string>();
+  const wire = new Map<string, string>();
   let tx: any,
     creates = 0,
     refunds = 0,
@@ -62,7 +63,17 @@ async function run() {
     const headers = new Headers(opts?.headers);
     assert.match(headers.get("BD-Traceid")!, /^[a-zA-Z0-9]{10,35}$/);
     assert.match(headers.get("BD-Timestamp")!, /^\d{14}$/);
+    const trace = headers.get("BD-Traceid")!;
+    assert.ok(!traces.has(trace));
+    traces.add(trace);
+    wire.set(trace, String(opts?.body));
     if (String(url).endsWith("orders/create")) {
+      assert.equal(payload.ru, returnUrl);
+      assert.equal(new URL(payload.ru).search, "");
+      assert.match(payload.amount, /^\d+\.\d{2}$/);
+      assert.match(payload.orderid, /^[a-zA-Z0-9]{32}$/);
+      assert.deepEqual(Object.keys(payload.additional_info), Array.from({length: 7}, (_, i) => "additional_info"+(i+1)));
+      for (const value of Object.values(payload.additional_info)) assert.match(String(value), /^[a-zA-Z0-9@,.?]+$/);
       if (rejectOrder)
         return new Response(
           await providerSeal({
@@ -119,12 +130,7 @@ async function run() {
         { status: 404 },
       );
     gets++;
-    assert.equal(payload.refund_details, "true");
-    if (payload.transactionid) {
-      lookupByTransactionId++;
-      assert.equal(payload.orderid, undefined);
-      assert.equal(payload.transactionid, tx.transactionid);
-    }
+    assert.deepEqual(payload, {mercid:tx.mercid,orderid:tx.orderid,refund_details:true});
     if (callbackDuringRetrieve) {
       callbackDuringRetrieve = false;
       await realFetch(local + "/webhook", {
@@ -205,7 +211,7 @@ async function run() {
       local + new URL(link).pathname.replace("/payments/billdesk", "");
     assert.match(await (await fetch(launch)).text(), /name="merchantid"/);
     assert.equal((await fetch(launch)).status, 410);
-    const popup=readReturnState(new URL(returnUrl({orderId:tx.orderid,studentId:st.id,feeId:f.id,channel:"popup"})).searchParams.get("state"))!;
+    const popup=readReturnState(returnCookie({orderId:tx.orderid,studentId:st.id,feeId:f.id,channel:"popup"}))!;
     assert.equal(new URL(appReturnUrl(popup)).searchParams.get("checkoutPopup"),"1");
     const notify = async () =>
       fetch(local + "/webhook", {
@@ -249,8 +255,7 @@ async function run() {
     assert.equal((await notify()).status, 200);
     tx.auth_status = "0002";
     await checkDueOrders();
-    assert.equal((await (await fetch(path, { headers })).json()).status, "PENDING");
-    assert.equal((await order("20")).status, 409);
+    assert.equal((await (await fetch(path, { headers })).json()).status, "SUCCESS");
     tx.auth_status = "0300";
     assert.equal((await notify()).status, 200);
     callbackDuringRetrieve = true;
@@ -259,7 +264,18 @@ async function run() {
       (await (await fetch(path, { headers })).json()).status,
       "SUCCESS",
     );
-    assert.ok(lookupByTransactionId > 0);
+    const success = (await (await fetch(path, {headers})).json()).acknowledgement;
+    assert.equal(success.confirmed, true);
+    assert.equal(success.status, "Success");
+    assert.equal(success.reference, tx.transactionid);
+    assert.equal(success.description, undefined);
+    assert.equal(success.transactionDate, tx.transaction_date);
+    const evidence = await db.billDeskExchange.findMany({where:{orderId:tx.orderid}});
+    for (const api of ["orders/create", "transactions/get"]) {
+      const record = evidence.find(e=>e.source===api)!;
+      assert.equal(await readArchive(record.requestBody!), wire.get(record.id));
+      assert.equal((await unseal(await readArchive(record.responseBody!))).orderid, tx.orderid);
+    }
     assert.equal((await db.billDeskUatOrder.findUniqueOrThrow({ where: { id: tx.orderid } })).reservedFeeId, null);
     assert.equal((await order("20")).status, 201);
     assert.equal((await order("20")).status, 409);
@@ -284,6 +300,8 @@ async function run() {
       ).status,
       303,
     );
+    assert.equal((await db.billDeskUatOrder.findUniqueOrThrow({where:{id:old.id}})).status, "FAILED");
+    assert.equal((await notify()).status, 200);
     await checkDueOrders();
     assert.equal(refunds, 1);
     await db.billDeskUatOrder.update({
@@ -310,76 +328,56 @@ async function run() {
       fetch(otherPath, {
         method: "POST",
         headers,
-        body: JSON.stringify({ amount: "10" }),
+        body: JSON.stringify({ amount: "10", channel: "app" }),
       });
     assert.equal((await start()).status, 201);
-    const returnState = new URL(issuedReturn).searchParams.get("state")!;
-    assert.equal(readReturnState(returnState)?.feeId, otherFee.id);
-    assert.equal(readReturnState(returnState + "x"), null);
-    assert.equal(
-      new URL(appReturnUrl(readReturnState(returnState)!)).origin,
-      "https://parent.idpskovvur.com",
-    );
+    assert.equal(issuedReturn, returnUrl);
     missingTransaction = true;
-    const closed = await fetch(local + "/return?state=" + returnState, {
-      method: "POST",
-      redirect: "manual",
-      body: new URLSearchParams({ terminal_state: "111", orderid: tx.orderid }),
+    const closed = await fetch(local + "/return", {
+      method:"POST", redirect:"manual",
+      body:new URLSearchParams({terminal_state:"111",orderid:tx.orderid}),
     });
-    assert.equal(closed.status, 303);
-    assert.match(
-      closed.headers.get("location")!,
-      /parent.idpskovvur.com.*studentId=.*feeId=/,
-    );
-    assert.equal(
-      (
-        await db.billDeskUatOrder.findUniqueOrThrow({
-          where: { id: tx.orderid },
-        })
-      ).status,
-      "CANCELLED",
-    );
-    assert.equal((await start()).status, 201);
-    // A provider pending result protects against duplicate attempts even after closing checkout.
-    missingTransaction = false;
-    tx.auth_status = "0002";
-    await fetch(
-      local +
-        "/return?state=" +
-        new URL(issuedReturn).searchParams.get("state"),
-      {
-        method: "POST",
-        redirect: "manual",
-        body: new URLSearchParams({ terminal_state: "111" }),
-      },
-    );
-    assert.equal((await start()).status, 409);
-    // Native callback returns to the registered scheme after processing the signed result.
-    tx.auth_status = "0399";
-    const nativeState = new URL(
-      returnUrl({
-        orderId: tx.orderid,
-        studentId: st.id,
-        feeId: otherFee.id,
-        channel: "app",
-      }),
-    ).searchParams.get("state");
-    const native = await fetch(local + "/return?state=" + nativeState, {
-      method: "POST",
-      body: new URLSearchParams({
-        transaction_response: await signedTransaction(tx),
-      }),
+    assert.equal(closed.status,400);
+    assert.equal((await start()).status,409);
+    await fetch(otherPath,{method:"POST",headers,body:JSON.stringify({action:"cancel"})});
+    assert.equal((await start()).status,201);
+    missingTransaction=false;
+    const unsigned = await fetch(local+"/return",{
+      method:"POST",body:new URLSearchParams({transaction_response:"invalid"}),redirect:"manual",
+    });
+    assert.equal(unsigned.status,400);
+    const raw = await signedTransaction(tx);
+    const native = await fetch(local+"/return",{
+      method:"POST",body:new URLSearchParams({transaction_response:raw}),redirect:"manual",
     });
     assert.match(await native.text(), /idpsparent:\/\/payments\/return/);
-    assert.equal((await start()).status, 201);
-    const unsigned = await fetch(local + "/return", {
-      method: "POST", body: new URLSearchParams({ orderid: tx.orderid, terminal_state:"111" }), redirect: "manual",
-    });
-    assert.equal(unsigned.status, 400);
-    const redirect = await fetch(local + "/return?state=" + new URL(issuedReturn).searchParams.get("state"),
-      { method: "POST", body: new URLSearchParams({transaction_response:"unverified"}), redirect:"manual" });
-    assert.equal(redirect.status, 303);
+    assert.equal(await db.billDeskWebhookEvent.count({where:{orderId:tx.orderid}}),0);
+    const ru = await db.billDeskExchange.findFirstOrThrow({where:{orderId:tx.orderid,source:"return"}});
+    assert.equal(await readArchive(ru.responseBody!),raw);
+    await db.billDeskUatOrder.update({where:{id:tx.orderid},data:{nextCheck:new Date(0)}});
+    await checkDueOrders();
+    const pending = await (await fetch(otherPath,{headers})).json();
+    assert.equal(pending.status,"PENDING");
+    assert.equal(pending.acknowledgement.confirmed,false);
+    assert.equal((await start()).status,409);
+    assert.equal((await fetch(local+"/webhook",{method:"POST",body:await seal({...tx,amount:"99.00"})})).status,422);
+    assert.equal((await fetch(local+"/webhook",{method:"POST",body:await seal({...tx,mercid:"OTHER"})})).status,401);
+    assert.equal((await fetch(local+"/webhook",{method:"POST",body:await seal({...tx,currency:"840"})})).status,422);
+    assert.equal((await fetch(local+"/webhook",{method:"POST",body:await seal({...tx,orderid:"Missing"})})).status,422);
+    assert.equal((await db.billDeskUatOrder.findUniqueOrThrow({where:{id:tx.orderid}})).status,"PENDING");
+    assert.equal((await notify()).status,200);
     assert.equal((await db.billDeskUatOrder.findUniqueOrThrow({where:{id:tx.orderid}})).status, "SUCCESS");
+    await checkDueOrders();
+    assert.equal((await start()).status, 201);
+    tx.auth_status = "0399";
+    tx.transaction_error_desc = "Test decline";
+    assert.deepEqual(await Promise.all([notify(), notify()]).then(rs=>rs.map(r=>r.status)), [200,200]);
+    await checkDueOrders();
+    const failure = (await (await fetch(otherPath,{headers})).json()).acknowledgement;
+    assert.equal(failure.status, "Failure");
+    assert.equal(failure.description, "Test decline");
+    assert.equal(failure.confirmed, false);
+    assert.equal(await db.billDeskWebhookEvent.count({where:{orderId:tx.orderid}}),1);
     assert.equal(await db.payment.count(), 0);
     assert.ok(gets >= 4);
     console.log(

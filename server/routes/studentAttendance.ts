@@ -10,7 +10,7 @@ import { attendanceErrorDetails } from "../lib/attendanceReminderStore";
 import { applyAfternoonMark, applyAttendanceScans, ensureRegister } from "../lib/attendanceMarks";
 import { finalizeTodayAttendance, openSchoolAttendanceDay } from "../lib/finalizeAttendance";
 
-import { declareHoliday, holidayReason, registerAllowed, startHolidayDispatch } from "../lib/schoolHoliday";
+import { cancelHoliday, sendHolidayCorrection, declareHoliday, holidayReason, registerAllowed, startHolidayDispatch } from "../lib/schoolHoliday";
 
 const router = express.Router();
 
@@ -34,9 +34,30 @@ router.post("/holidays", auth, async (req: AuthRequest, res: Response) => {
   }
 });
 
+router.post("/holidays/cancel", auth, async (req: AuthRequest, res: Response) => {
+  const actor = resolveAuthUserId(req.user);
+  if (!actor || !isSchoolAdministratorRole(req.user.role))
+    return res.status(403).json({message:"School administrators only."});
+  const {date: key, broadcastId} = req.body ?? {};
+  const date = attendanceDay(typeof key === "string" ? key : "");
+  if (!Number.isFinite(+date) || !Number.isSafeInteger(broadcastId) || broadcastId <= 0)
+    return res.status(400).json({message:"Select a scheduled holiday from the calendar."});
+  try {
+    const result = await cancelHoliday(date, broadcastId, actor);
+    if ("error" in result) return res.status(409).json({message:result.error});
+    sendHolidayCorrection(result.broadcast);
+    void logAudit({req,action:"CANCEL_HOLIDAY",tag:"ATTENDANCE",entityType:"SchoolHoliday",entityId:key,
+      details:`Cancelled ${key} (notice ${broadcastId}): ${result.reason}`});
+    return res.json({data:{date:key, cancelled:true}});
+  } catch (error) {
+    console.error("[cancel holiday]", attendanceErrorDetails(error));
+    return res.status(503).json({message:"Could not confirm cancellation. Refresh the calendar before trying again."});
+  }
+});
+
 router.get("/holidays", auth, async (req: AuthRequest, res: Response) => {
   if (!isStaffRole(req.user.role)) return res.sendStatus(403);
-  const rows = await prisma.schoolHoliday.findMany({where:{date:{gte:attendanceDay(schoolDate())}},orderBy:{date:"asc"},select:{date:true,reason:true}});
+  const rows = await prisma.schoolHoliday.findMany({where:{date:{gte:attendanceDay(schoolDate())}},orderBy:{date:"asc"},select:{date:true,reason:true,broadcastId:true}});
   res.set("Cache-Control","no-store").json({data:rows.map(row=>({...row,date:row.date.toISOString().slice(0,10)}))});
 });
 const dayStart = (value?: string) => {

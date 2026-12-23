@@ -1,6 +1,5 @@
 import express, { ErrorRequestHandler } from "express";
 import { keys, unseal } from "../lib/billdeskGateway";
-import { notifyTransaction } from "../lib/billdeskReconcile";
 import { recordBillDeskTransaction } from "../lib/billdeskEvidence";
 
 const router = express.Router();
@@ -27,8 +26,7 @@ router.post("/", text, form, json, async (req, res) => {
 
   if (event?.mercid !== merchantId) return res.sendStatus(401);
   try {
-    if (!(await recordBillDeskTransaction(event))) return res.sendStatus(422);
-    await notifyTransaction(event);
+    if (!(await recordBillDeskTransaction(event, payload))) return res.sendStatus(422);
     return res.status(200).end();
   } catch {
     console.error("BillDesk webhook inbox write failed");

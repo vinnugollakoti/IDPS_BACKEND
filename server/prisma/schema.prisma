@@ -843,6 +843,7 @@ model ReportCard {
 }
 
 model BillDeskWebhookEvent {
+  verifiedWebhook Boolean @default(false)
   eventKey      String   @id
   merchantId    String
   orderId       String
@@ -855,7 +856,27 @@ model BillDeskWebhookEvent {
   @@index([merchantId, orderId])
 }
 
+// Server-only UAT evidence. The encrypted envelopes contain exact wire strings.
+model BillDeskExchange {
+  id          String @id
+  orderId     String
+  source      String
+  requestTime String?
+  requestBody String?
+  responseBody String?
+  httpStatus  Int?
+  createdAt   DateTime @default(now())
+
+  @@index([orderId, createdAt])
+}
+
 model BillDeskUatOrder {
+  channel        String @default("web")
+  purpose        String @default("School fees")
+  authStatus     String?
+  transactionDate DateTime?
+  errorDescription String?
+  webhookConfirmedAt DateTime?
   verificationLeaseUntil DateTime?
   id             String @id
   traceId        String @unique
