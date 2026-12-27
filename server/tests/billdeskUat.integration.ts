@@ -38,6 +38,7 @@ async function run() {
   const realFetch = global.fetch;
   let issuedReturn = "";
   let missingTransaction = false;
+  let unrelated404 = false;
   let rejectOrder = false;
   let callbackDuringRetrieve = false;
   const traces = new Set<string>();
@@ -126,8 +127,8 @@ async function run() {
     if (missingTransaction)
       return new Response(
         await providerSeal({
-          error_type: "inaccessable_resource_error",
-          error_code: "NOT_FOUND",
+          error_type: "not_found_error",
+          error_code: unrelated404 ? "NOT_FOUND" : "TRNFE0001",
         }),
         { status: 404 },
       );
@@ -342,7 +343,70 @@ async function run() {
     });
     assert.equal(closed.status,400);
     assert.equal((await start()).status,409);
-    await fetch(otherPath,{method:"POST",headers,body:JSON.stringify({action:"cancel"})});
+    const close = (orderId?: string) => fetch(otherPath,{method:"POST",headers,body:JSON.stringify({action:"cancel",orderId})});
+    const current = async () => (await fetch(otherPath,{headers})).json();
+    assert.equal((await current()).orderId, tx.orderid);
+    assert.equal((await close()).status,400);
+    await close("stale");
+    assert.equal((await current()).status,"PENDING");
+    await close(tx.orderid);
+    assert.equal((await current()).status,"CANCEL_REQUESTED");
+    const ageAndCheck = async (age: number) => {
+      const first = await db.billDeskExchange.findFirst({where:{orderId:tx.orderid,source:"transactions/get"},
+        orderBy:{createdAt:"asc"}, select:{id:true}});
+      if (first) await db.billDeskExchange.update({where:{id:first.id},data:{createdAt:new Date(Date.now()-age+1000)}});
+      await db.billDeskUatOrder.update({where:{id:tx.orderid},data:{
+        createdAt:new Date(Date.now()-age),checkoutUntil:new Date(0),nextCheck:new Date(0),
+      }});
+      await checkDueOrders();
+    };
+    unrelated404 = true;
+    await ageAndCheck(30000);
+    assert.equal((await current()).status,"CANCEL_REQUESTED");
+    unrelated404 = false;
+    await ageAndCheck(30000);
+    assert.equal((await current()).status,"CANCELLED");
+    assert.equal((await start()).status,201);
+    await ageAndCheck(7200000);
+    assert.equal((await current()).status,"PENDING");
+    await ageAndCheck(7200000);
+    assert.equal((await current()).status,"CANCELLED");
+    assert.equal((await start()).status,201);
+    const cookie = returnCookie({orderId:tx.orderid,studentId:st.id,feeId:otherFee.id,channel:"app"});
+    const terminal = await fetch(local + "/return", {
+      method:"POST", redirect:"manual", headers: {cookie:"idps_bd="+cookie},
+      body:new URLSearchParams({terminal_state:"111"}),
+    });
+    assert.equal(terminal.status,200);
+    assert.equal((await current()).status,"CANCEL_REQUESTED");
+    // The browser redirect returns before its independent inquiry completes.
+    await new Promise<void>((resolve,reject) => {
+      let attempts = 0;
+      const check = async () => {
+        const row = await db.billDeskUatOrder.findUniqueOrThrow({where:{id:tx.orderid}});
+        if (!row.verificationLeaseUntil && row.nextCheck && +row.nextCheck > Date.now()) return resolve();
+        if (++attempts >= 100) return reject(new Error("Close verification did not finish"));
+        setTimeout(() => void check().catch(reject), 20);
+      };
+      void check().catch(reject);
+    });
+    await ageAndCheck(30000);
+    assert.equal((await current()).status,"CANCELLED");
+    assert.equal((await start()).status,201);
+    missingTransaction = false;
+    tx.auth_status = "0002";
+    await close(tx.orderid);
+    assert.equal((await current()).acknowledgement.status, "Pending");
+    missingTransaction = true;
+    await ageAndCheck(7200000);
+    assert.equal((await start()).status,409);
+    // Restore chronological order for the latest-attempt lookup after release.
+    await db.billDeskUatOrder.update({where:{id:tx.orderid},data:{createdAt:new Date()}});
+    tx.auth_status = "0300";
+    assert.equal((await notify()).status,200);
+    assert.equal((await current()).status,"SUCCESS");
+    missingTransaction = false;
+    await checkDueOrders();
     assert.equal((await start()).status,201);
     missingTransaction=false;
     const unsigned = await fetch(local+"/return",{

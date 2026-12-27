@@ -1,3 +1,7 @@
+import { FeeType } from "../generated/prisma/client";
+import { feeReminders, setExamRelease } from "../lib/parentAlerts";
+import { dispatchParentAlerts } from "../lib/parentAlertDelivery";
+import { resolveAuthUserId } from "../lib/authIdentity";
 import express, {Request, Response} from "express";
 import prisma from "../prisma/client";
 import { canManageClass } from "../lib/teacherClassScope";
@@ -281,6 +285,37 @@ router.delete("/delete-exam", auth, async (req: AuthRequest, res: Response) => {
     }
 });
 
+async function moduleDenied(req: AuthRequest, module: string) {
+    const userId = resolveAuthUserId(req.user);
+    if (!userId) return true;
+    const permission = await prisma.userPermission.findUnique({ where: { userId_module: { userId, module } } });
+    return permission?.isAllowed === false;
+}
+
+router.post("/fee-reminders", auth, async (req: AuthRequest, res: Response) => {
+    try {
+        if (!isSchoolAdministratorRole(req.user.role) || await moduleDenied(req, "fees")) {
+            return res.status(403).json({message: "Fee Center access required"});
+        }
+        const { studentIds, action, feeType } = req.body ?? {};
+        if (!Array.isArray(studentIds) || !studentIds.length || studentIds.length > 2000 ||
+            !studentIds.every(id => Number.isSafeInteger(id) && id > 0 && id <= 2147483647) ||
+            !["preview", "send"].includes(action) || (feeType !== undefined && !Object.values(FeeType).includes(feeType))) {
+            return res.status(400).json({message: "Choose a valid student list and fee category."});
+        }
+        const ids = [...new Set<number>(studentIds)];
+        const summary = await prisma.$transaction(tx => feeReminders(tx, ids, action === "send", feeType), {timeout: 15000});
+        if (action === "send" && summary.queued) {
+            void dispatchParentAlerts();
+            void logAudit({ req, action: "SEND_FEE_REMINDERS", tag: "FEE", entityType: "ParentAlert",
+                details: `Queued ${summary.queued} private reminders for ${feeType ?? "all categories"}.` });
+        }
+        return res.json(summary);
+    } catch {
+        return res.status(500).json({ message: "Could not prepare fee reminders. Check the list and retry." });
+    }
+});
+
 router.post("/release-exam", auth, async(req: AuthRequest, res: Response) => {
     try {
         if (!isStaffRole(req.user.role)) {
@@ -288,43 +323,30 @@ router.post("/release-exam", auth, async(req: AuthRequest, res: Response) => {
         }
 
         const { examId, examName, classId, isReleased } = req.body;
-        const releaseState = isReleased !== undefined ? Boolean(isReleased) : true;
-
-        if (!examId && (!examName || !classId)) {
-            return res.status(400).json({ message: "Missing required fields: examId or examName and classId" });
+        if ((isReleased !== undefined && typeof isReleased !== "boolean") || await moduleDenied(req, "exams")) {
+            return res.status(403).json({message: "Invalid release request or access denied."});
         }
-
-        const releaseClass = examId
-            ? (await prisma.exam.findUnique({where:{id:Number(examId)},select:{classId:true}}))?.classId
-            : Number(classId);
-        if (!releaseClass || !(await canManageClass(req.user, releaseClass))) return res.status(403).json({message:"Class unavailable"});
-
-        // Perform release update
-        let updatedCount = 0;
-        if (examId) {
-            const updated = await prisma.exam.updateMany({
-                where: { id: Number(examId) },
-                data: { isReleased: releaseState }
-            });
-            updatedCount = updated.count;
-        } else if (examName && classId) {
-            const updated = await prisma.exam.updateMany({
-                where: {
-                    name: String(examName),
-                    classId: Number(classId)
-                },
-                data: { isReleased: releaseState }
-            });
-            updatedCount = updated.count;
+        const releaseState = isReleased ?? true;
+        const id = examId == null ? undefined : Number(examId);
+        if (id !== undefined && (!Number.isSafeInteger(id) || id <= 0)) return res.status(400).json({message:"Invalid exam"});
+        const target = id ? await prisma.exam.findUnique({ where:{id}, select:{name:true, classId:true} })
+            : {name: examName, classId: Number(classId)};
+        if (!target || typeof target.name !== "string" || !target.name.trim() || !Number.isSafeInteger(target.classId) ||
+            target.classId <= 0 || !(await canManageClass(req.user, target.classId))) {
+            return res.status(403).json({message:"Class or exam unavailable"});
         }
+        const result = await prisma.$transaction(tx => setExamRelease(tx, target.classId, target.name, releaseState, id), {timeout:15000});
+        if (!result) return res.status(404).json({message:"Exam not found"});
+        const { updatedCount, queued } = result;
+        if (queued) void dispatchParentAlerts();
 
-        await logAudit({
+        if (updatedCount) await logAudit({
             req,
             action: releaseState ? "RELEASE_EXAM_RESULTS" : "UNRELEASE_EXAM_RESULTS",
             tag: "EXAM" as any,
-            details: `${releaseState ? 'Released' : 'Unreleased'} exam results (${examName || examId}) for Class ID #${classId}`,
+            details: `${releaseState ? 'Released' : 'Unreleased'} exam results (${target.name}) for Class ID #${target.classId}; ${queued} parent alerts`,
             entityType: "Exam",
-            entityId: String(examId || classId),
+            entityId: String(id || target.classId),
         });
 
         void serverCache.clear();
@@ -332,7 +354,7 @@ router.post("/release-exam", auth, async(req: AuthRequest, res: Response) => {
         return res.json({
             message: `Successfully ${releaseState ? 'released' : 'unreleased'} exam results for parents.`,
             isReleased: releaseState,
-            updatedCount
+            updatedCount, queued
         });
     } catch (err: any) {
         console.error("Error releasing exam:", err);

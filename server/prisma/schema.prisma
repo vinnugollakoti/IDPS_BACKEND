@@ -34,6 +34,7 @@ model Parent {
 }
 
 model ParentStudent {
+  alerts ParentAlert[]
   parentId  Int
   studentId Int
 
@@ -42,6 +43,26 @@ model ParentStudent {
 
   @@id([parentId, studentId])
   @@index([studentId])
+}
+
+// One private inbox entry per linked child and event, also used as a push outbox.
+model ParentAlert {
+  id         Int           @id @default(autoincrement())
+  parentId   Int
+  studentId  Int
+  link       ParentStudent @relation(fields: [parentId, studentId], references: [parentId, studentId], onDelete: Cascade)
+  eventKey   String
+  examId     Int?
+  exam       Exam?         @relation(fields: [examId], references: [id], onDelete: Cascade)
+  createdAt  DateTime      @default(now())
+  claimedAt  DateTime?
+  accepted   Int           @default(0)
+  failed     Int           @default(0)
+
+  @@unique([parentId, studentId, eventKey])
+  @@index([parentId, createdAt])
+  @@index([examId])
+  @@index([claimedAt, createdAt])
 }
 
 model Student {
@@ -478,6 +499,7 @@ model ClassSubject {
 }
 
 model Exam {
+  alerts ParentAlert[]
   reportCards ReportCard[]
   id         Int      @id @default(autoincrement())
   name       String

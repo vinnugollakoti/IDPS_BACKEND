@@ -15,7 +15,7 @@ import {
   keys,
   timestamp,
 } from "../lib/billdeskGateway";
-import { afterHour, isEnabled, checkOrderNow } from "../lib/billdeskReconcile";
+import { afterHour, isEnabled, checkOrderNow, requestCheckoutClose } from "../lib/billdeskReconcile";
 
 const router = express.Router();
 const digest = (v: string) => createHash("sha256").update(v).digest("hex");
@@ -140,6 +140,8 @@ router.get(path, async (req: AuthRequest, res) => {
   }
   return res.json({
     enabled: true,
+    orderId: row?.id,
+    canClose: row?.status === "PENDING" && !row.authStatus && !row.transactionId && !!row.reservedFeeId,
     status: row?.status,
     reason: row?.reason,
     amount: row?.amount.toFixed(2),
@@ -162,8 +164,13 @@ router.get(path, async (req: AuthRequest, res) => {
 });
 router.post(path, async (req: AuthRequest, res) => {
   if (["refresh", "cancel"].includes(req.body?.action)) {
+    const close = req.body.action === "cancel";
+    const requestedId = req.body.orderId;
+    if ((close || requestedId !== undefined) && (typeof requestedId !== "string" || !/^[a-zA-Z0-9]{1,120}$/.test(requestedId)))
+      return res.status(400).json({ message: "A valid checkout reference is required." });
     const order = await db.billDeskUatOrder.findFirst({
       where: {
+        id: requestedId,
         feeId: Number(req.params.feeId),
         parentUserId: Number(req.user.userId),
         reservedFeeId: Number(req.params.feeId),
@@ -173,17 +180,8 @@ router.post(path, async (req: AuthRequest, res) => {
       orderBy: { createdAt: "desc" },
     });
     if (order) {
-      if (req.body.action === "cancel")
-        await db.billDeskUatOrder.updateMany({
-          where: { id: order.id, status: "PENDING", authStatus: null },
-          data: {
-            status: "CANCEL_REQUESTED",
-            nextCheck: new Date(),
-            checkoutHash: null,
-            reason: "Checkout closed. Verifying the bank response.",
-          },
-        });
-      await checkOrderNow(order.id, req.body.action === "cancel");
+      const changed = close && await requestCheckoutClose(order.id);
+      await checkOrderNow(order.id, changed);
     }
     return res.json({ refreshed: true });
   }
@@ -287,7 +285,7 @@ router.post(path, async (req: AuthRequest, res) => {
     });
     return res
       .status(201)
-      .json({ status: "PENDING", checkoutUrl: launchUrl(id) });
+      .json({ status: "PENDING", orderId: id, checkoutUrl: launchUrl(id) });
   } catch (err) {
     if (
       err instanceof GatewayError &&

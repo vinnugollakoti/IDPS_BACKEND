@@ -4,6 +4,7 @@ import { unseal, keys } from "../lib/billdeskGateway";
 import { readReturnState, appReturnUrl } from "../lib/billdeskReturnState";
 import db from "../prisma/client";
 import { callbackEvidence, matchesOrder } from "../lib/billdeskEvidence";
+import { requestCheckoutClose, checkOrderNow } from "../lib/billdeskReconcile";
 
 const router = express.Router();
 router.use((_req, res, next) => {
@@ -23,7 +24,7 @@ router.post(
       if (event?.mercid !== keys().merchant || typeof event.orderid !== "string") return res.sendStatus(400);
     }
     // A signed, short-lived browser cookie can restore navigation on cancellation.
-    // It is not evidence of payment and never changes an order.
+    // A browser close can request verification but cannot release a reservation.
     const cookie = readReturnState(req.get("cookie")?.match(/(?:^|;\s*)idps_bd=([^;]+)/)?.[1]);
     const orderId = event?.orderid ?? (req.body?.terminal_state === "111" ? cookie?.orderId : null);
     if (!orderId) return res.status(400).send("Return to School fees to check your payment.");
@@ -33,6 +34,10 @@ router.post(
       await db.billDeskExchange.createMany({
         data: [await callbackEvidence("return", order.id, payload)], skipDuplicates: true,
       });
+    } else if (cookie?.orderId === order.id && cookie.feeId === order.feeId &&
+               cookie.studentId === order.studentId && (!req.body.orderid || req.body.orderid === order.id) &&
+               await requestCheckoutClose(order.id)) {
+      void checkOrderNow(order.id, true).catch(() => console.warn("Checkout close verification deferred"));
     }
     const destination = {
       orderId: order.id, studentId: order.studentId, feeId: order.feeId,
