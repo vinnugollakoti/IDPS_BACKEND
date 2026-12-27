@@ -43,6 +43,18 @@ These answers refer to the revised UAT implementation, not a deployed service. D
 
 ## Local verification
 
+For an abandoned checkout, app/browser dismissal requests a status check for
+that parent's specific order. A hosted terminal_state=111 return must match
+the signed checkout cookie. Neither signal posts a payment or proves cancellation.
+The worker also checks expired, unconfirmed orders after one hour if no close
+signal arrived. A reservation is released as cancelled only after two signed
+Retrieve not_found_error/TRNFE0001 replies at least ten seconds apart, with
+no transaction, signed return, webhook or successful Retrieve response on file.
+This closes the local checkout, not a bank transaction. Known pending payments
+stay protected from retries, even when BILLDESK_UAT_AUTO_CANCEL is enabled.
+For a device smoke test, exercise Android Back, popup close, and same-tab Back,
+then verify a completed payment and a real pending payment remain protected.
+
 - Simulated JOSE gateway and real PostgreSQL: checkout ownership, overpayment, duplicate submission, single-use checkout, signed and tampered callbacks, correlation checks, pending and failed outcomes, webhook confirmation, late success/refund, cancellation checks and unchanged fee ledger.
 - Ledger isolation: neither RU nor Retrieve success alone may generate a receipt. A server inquiry can report gateway success while the UAT order waits for webhook confirmation.
 - UAT archive test: original API request and return payload round-trip, private evidence export and rejection of a wrong outcome.

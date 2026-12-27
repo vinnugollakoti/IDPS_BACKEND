@@ -51,3 +51,12 @@ reopening the app retains the sample roster and signing out returns to Google
 sign-in. Provide reusable access instructions privately in Play Console. Resolve
 any Google sign-in challenges and verify access to all features required for
 review before submission; this workspace only demonstrates the student roster.
+
+## Parent Android review
+
+Use the same verified Google address, `idpsplaystorelogin@gmail.com`, in the
+updated Parent Android build. It sends `app: "parent"` and `platform: "android"`.
+The signed review session selects only the parent sample routes for 12 hours.
+No User, Parent, student seed, review hash or OTP is required. Both demo sessions
+are isolated from school accounts, payments, push registrations and writes.
+The platform field selects a flow; it is not proof of a device's identity.

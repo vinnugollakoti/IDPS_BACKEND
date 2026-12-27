@@ -4,6 +4,7 @@ import {checkDueOrders} from "./lib/billdeskReconcile";
 import billdeskWebhook from "./routes/billdesk";
 import billdeskReturn from "./routes/billdeskReturn";
 import reportCards from "./routes/reportCards";
+import { dispatchParentAlerts } from "./lib/parentAlertDelivery";
 import studentFeedback from "./routes/studentFeedback";
 import express, { Request, Response } from "express";
 import cors from "cors";
@@ -273,6 +274,8 @@ const server = app.listen(port, () => {
     scheduleAttendanceFinalization();
     scheduleAttendanceReminders();
     startHolidayDispatch();
+    void dispatchParentAlerts();
+    setInterval(() => void dispatchParentAlerts(), 60_000).unref();
 });
 
 // ─── OOM Prevention Watchdog ──────────────────────────────────────────────────

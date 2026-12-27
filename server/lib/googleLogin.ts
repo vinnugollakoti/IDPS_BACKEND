@@ -38,10 +38,11 @@ export const createGoogleLogin = (resolveKey: JWTVerifyGetKey): RequestHandler =
   // App/platform select the client flow, never the identity. Reserved addresses must
   // never reach school account lookup, even if a matching staff row exists.
   if (isReservedPlayReviewEmail(email)) {
-    if (email !== playReviewEmail || req.body.app !== "teacher" || req.body.platform !== "android") {
+    const app = req.body.app;
+    if (email !== playReviewEmail || (app !== "teacher" && app !== "parent") || req.body.platform !== "android") {
       res.status(403).json({message:"This account is not authorized for this app."}); return;
     }
-    res.json({ token: issuePlayReviewSession(subject), user: playReviewProfile() });
+    res.json({ token: issuePlayReviewSession(subject, app), user: playReviewProfile(app) });
     return;
   }
   try {

@@ -34,7 +34,7 @@ export async function sendHolidayNotice(id: number, title: string, body: string)
   return dispatch(tokens, { id, title, body, type: "holiday", url: "/?noticeId=" + id }, new Date(Date.now()+86400000));
 }
 
-async function dispatch(tokens: {token:string; platform:string | null; user:{role:string}}[], payload: {title:string;body:string;[key:string]:unknown}, validUntil: Date) {
+export async function dispatch(tokens: {token:string; platform:string | null; user:{role:string}}[], payload: {title:string;body:string;[key:string]:unknown}, validUntil: Date) {
   const { title, body } = payload;
   const ttl = () => Math.max(0, Math.floor((+validUntil - Date.now()) / 1000));
   let accepted = 0;

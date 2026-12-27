@@ -1,7 +1,7 @@
 import { Prisma } from "../generated/prisma/client";
 import db from "../prisma/client";
 import { matchesOrder, transactionFields } from "./billdeskEvidence";
-import { retrievePayload, gatewayRequest, GatewayError, istDate, keys } from "./billdeskGateway";
+import { retrievePayload, gatewayRequest, GatewayError, istDate, keys, readArchive, unseal } from "./billdeskGateway";
 import type { BillDeskUatOrder } from "../generated/prisma/client";
 
 const hour = 3600000;
@@ -43,28 +43,72 @@ const matchingSuccess = (order: BillDeskUatOrder) => db.billDeskWebhookEvent.fin
   select: { transactionId: true, receivedAt: true },
 });
 
+// Closing the UI only records intent. BillDesk must be checked independently.
+export async function requestCheckoutClose(id: string) {
+  const updated = await db.billDeskUatOrder.updateMany({
+    where: { id, merchantId: keys().merchant, status: "PENDING", reservedFeeId: { not: null },
+      authStatus: null, transactionId: null, webhookConfirmedAt: null },
+    data: { status: "CANCEL_REQUESTED", checkoutHash: null, checkoutData: Prisma.DbNull,
+      nextCheck: new Date(), reason: "Checkout closed. Verifying payment status." },
+  });
+  return updated.count === 1;
+}
+
+// A single lookup can race payment initiation. Verify a separate, earlier
+// response using the archived wire message, not the HTTP status alone.
+async function priorMissingTransaction(orderId: string, before: Date) {
+  const row = await db.billDeskExchange.findFirst({
+    where: { orderId, source: "transactions/get", httpStatus: 404, createdAt: { lt: before } },
+    orderBy: { createdAt: "desc" }, select: { responseBody: true },
+  });
+  if (!row?.responseBody) return false;
+  try {
+    const prior = await unseal(await readArchive(row.responseBody));
+    return prior.error_type === "not_found_error" && prior.error_code === "TRNFE0001";
+  } catch { return false; }
+}
+
 async function reconcile(order: BillDeskUatOrder) {
   if (order.merchantId !== keys().merchant)
     throw new Error("Merchant configuration changed");
   const signal = await matchingSuccess(order);
+  const started = Date.now();
   let txn;
   try {
     txn = await gatewayRequest("transactions/get", retrievePayload(order.merchantId, order.id));
   } catch (error) {
-    // Only a verified provider response may release a closed checkout.
+    // TRNFE0001 is the signed Retrieve response for a missing transaction.
+    // Never unlock on a generic HTTP error, mere timeout or known transaction.
+    const age = Date.now() - order.createdAt.getTime();
+    const abandoned = order.status === "PENDING" && age >= hour &&
+      (!order.checkoutUntil || order.checkoutUntil.getTime() <= Date.now());
     if (
       error instanceof GatewayError &&
       error.status === 404 &&
-      order.authStatus !== "0300" &&
-      !signal && !await matchingSuccess(order) &&
-      ["CANCEL_REQUESTED", "CANCELLED"].includes(order.status)
+      error.category === "not_found_error" && error.code === "TRNFE0001" &&
+      ["PENDING", "CANCEL_REQUESTED", "CANCELLED"].includes(order.status) &&
+      !order.authStatus && !order.transactionId && !order.webhookConfirmedAt && !signal &&
+      !await db.billDeskExchange.findFirst({where: {orderId: order.id, OR: [
+        {source: {in: ["return","webhook"]}}, {source:"transactions/get", httpStatus: 200},
+      ]}, select:{id:true}})
     ) {
+      const open = order.status === "PENDING" && !abandoned;
+      if (open || !await priorMissingTransaction(order.id, new Date(started - 10_000))) {
+        // An open checkout without a transaction is normal, not a connection error.
+        const next = open ? Math.min(Date.now() + (age < 5 * minute ? minute : 5 * minute),
+          order.createdAt.getTime() + hour) : Date.now() + 10_000;
+        await db.billDeskUatOrder.updateMany({
+          where: leaseWhere(order),
+          data: { verificationLeaseUntil: null, nextCheck: new Date(next) },
+        });
+        return;
+      }
       const nextDay = new Date(
         Date.parse(istDate(order.createdAt).slice(0, 10) + "T01:30:00+05:30") +
           24 * hour,
       );
       await db.billDeskUatOrder.updateMany({
-        where: leaseWhere(order),
+        where: { ...leaseWhere(order), authStatus: null, transactionId: null, webhookConfirmedAt: null },
         data: {
           status: "CANCELLED",
           verificationLeaseUntil: null,
@@ -148,37 +192,21 @@ async function reconcile(order: BillDeskUatOrder) {
     return;
   }
   if (txn.auth_status !== "0300") {
-    const pendingFields = !order.webhookConfirmedAt && order.authStatus !== "0300" && order.status === "PENDING"
+    const pendingFields = !order.webhookConfirmedAt && order.authStatus !== "0300" && ["PENDING", "CANCEL_REQUESTED"].includes(order.status)
       ? transactionFields(txn) : {};
     const latestSignal = signal ?? await matchingSuccess(order);
     const fast = (latestSignal && Date.now() - latestSignal.receivedAt.getTime() < 5 * minute) ||
       Date.now() - order.createdAt.getTime() < 5 * minute;
     if (order.status === "CANCEL_REQUESTED") {
       await update({
+        ...pendingFields,
         nextCheck: fast ? fastInquiry() : nextInquiry(order),
         reason:
           "Checkout closed. The bank is still confirming this payment. We will update it automatically.",
       });
       return;
     }
-    const mayRetry =
-      txn.auth_status === "0002" &&
-      order.authStatus !== "0300" &&
-      !latestSignal &&
-      process.env.BILLDESK_UAT_AUTO_CANCEL === "true" &&
-      Date.now() - order.createdAt.getTime() >= hour &&
-      order.status === "PENDING";
-    if (mayRetry) {
-      await update({
-        status: "RETRY_ALLOWED",
-        ...pendingFields,
-        reservedFeeId: null,
-        nextCheck: nextInquiry(order),
-        reason:
-          "The bank still reports pending. Another UAT attempt is permitted.",
-      });
-      return;
-    }
+    // A bank-reported pending transaction must not be retried based on age.
     await update({
       ...pendingFields,
       nextCheck: fast ? fastInquiry() : nextInquiry(order),
@@ -300,6 +328,8 @@ export async function checkDueOrders() {
       if (!claimed.length) continue;
       if (
         process.env.BILLDESK_UAT_AUTO_CANCEL === "true" &&
+        row.status !== "CANCELLED" && row.status !== "FAILED" &&
+        !(["CANCEL_REQUESTED", "PENDING"].includes(row.status) && !row.authStatus && !row.transactionId) &&
         istDate(row.createdAt).slice(0, 10) !== istDate(new Date()).slice(0, 10) &&
         !await matchingSuccess(row)
       ) {

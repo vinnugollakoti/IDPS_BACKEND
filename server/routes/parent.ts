@@ -62,14 +62,30 @@ async function getLinkedStudent(req: AuthRequest, studentId: number) {
 
 router.get("/notifications", async (req: AuthRequest, res: Response) => {
   try {
-    if (!await getParent(req)) return res.status(403).json({ message: "Parent account required" });
+    const parent = await getParent(req);
+    if (!parent) return res.status(403).json({ message: "Parent account required" });
     const notices = await prisma.broadcastNotification.findMany({
       where: { targetAudience: { in: ["PARENTS", "BOTH"] } },
       select: { id: true, title: true, body: true, imageUrl: true, createdAt: true },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       take: 100,
     });
-    res.set("Cache-Control", "private, no-store").json({ notices });
+    const alerts = await prisma.parentAlert.findMany({
+      where: { parentId: parent.id },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 100,
+      include: { link: { select: { student: { select: { name: true, classId: true } } } },
+        exam: { select: { name: true, isReleased: true, classId: true } } },
+    });
+    const personal = alerts.filter(a => !a.exam || (a.exam.isReleased && a.exam.classId === a.link.student.classId))
+      .map(a => ({
+        id: "private-" + a.id, studentId: a.studentId, examId: a.examId, createdAt: a.createdAt,
+        type: a.exam ? "EXAM_RELEASED" : "FEE_REMINDER",
+        title: a.exam ? a.exam.name + " results published" : "School fee reminder",
+        body: a.exam ? "View the published marks for " + a.link.student.name + "."
+          : "Review the latest fee balance for " + a.link.student.name + ". If already paid, no action is needed.",
+      }));
+    const inbox = [...personal, ...notices].sort((a,b) => +b.createdAt - +a.createdAt);
+    res.set("Cache-Control", "private, no-store").json({ notices: inbox.slice(0, 100) });
   } catch {
     res.status(500).json({ message: "Could not load school announcements" });
   }
