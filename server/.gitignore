@@ -8,3 +8,7 @@ node_modules
 errorcodes.md
 .env.example
 /evidence.txt
+
+# Firebase Admin keys belong in Expo credentials, not in source or app bundles.
+idps-parent-app-f2a36-*.json
+*-firebase-adminsdk-*.json
