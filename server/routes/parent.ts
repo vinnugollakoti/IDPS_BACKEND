@@ -60,6 +60,21 @@ async function getLinkedStudent(req: AuthRequest, studentId: number) {
   return student ? { parent, student } : null;
 }
 
+router.get("/notifications", async (req: AuthRequest, res: Response) => {
+  try {
+    if (!await getParent(req)) return res.status(403).json({ message: "Parent account required" });
+    const notices = await prisma.broadcastNotification.findMany({
+      where: { targetAudience: { in: ["PARENTS", "BOTH"] } },
+      select: { id: true, title: true, body: true, imageUrl: true, createdAt: true },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+      take: 100,
+    });
+    res.set("Cache-Control", "private, no-store").json({ notices });
+  } catch {
+    res.status(500).json({ message: "Could not load school announcements" });
+  }
+});
+
 router.get("/students", async (req: AuthRequest, res: Response) => {
   try {
     const parent = await getParent(req);
@@ -78,6 +93,31 @@ router.get("/students/:studentId/profile", async (req: AuthRequest, res: Respons
     const classSubjects = await prisma.classSubject.findMany({ where: { classId: linked.student.classId }, include: { subject: { select: { name: true } } }, orderBy: { subject: { name: "asc" } } });
     return res.json({ student: { id: studentId, classId: linked.student.classId, className: linked.student.class.name, section: linked.student.class.section }, classTeacher: linked.student.class.teacher?.name ?? linked.student.class.teachers[0]?.teacher.name ?? null, parent: parentLinks[0] ? { name: parentLinks[0].parent.name, relation: parentLinks[0].parent.relation } : null, subjects: classSubjects.map(item => item.subject.name) });
   } catch (error) { console.error("GET parent student profile", error); return res.status(500).json({ message: "Could not fetch student profile" }); }
+});
+
+router.get("/students/:studentId/contacts", async (req: AuthRequest, res: Response) => {
+  try {
+    const studentId = Number(req.params.studentId);
+    if (!Number.isSafeInteger(studentId) || studentId < 1) return res.status(400).json({ message: "Invalid student id" });
+    const linked = await getLinkedStudent(req, studentId);
+    if (!linked) return res.status(403).json({ message: "Student is not linked to this parent account" });
+    const classroom = linked.student.class;
+    const teacherIds = [classroom.teacher?.userId, ...classroom.teachers.map(t => t.teacher.userId)]
+      .filter((id): id is number => id !== undefined);
+    const staff = await prisma.user.findMany({
+      where: { OR: [{ role: "TEACHER", id: { in: teacherIds } }, { role: "RECEPTIONIST" }] },
+      select: { name: true, role: true, phone: true, teacher: { select: { phone: true } } },
+      orderBy: { name: "asc" },
+    });
+    const contacts = staff.map(person => {
+      const phone = (person.role === "TEACHER" ? person.teacher?.phone : person.phone)?.replace(/[ ()-]/g, "");
+      return { name: person.name, role: person.role,
+        phone: phone && /^\+?\d{7,15}$/.test(phone) && !/^(\d)\1+$/.test(phone) ? phone : null };
+    });
+    res.set("Cache-Control", "private, no-store").json({ contacts });
+  } catch {
+    res.status(500).json({ message: "Could not load school contacts" });
+  }
 });
 
 router.get("/attendance/:studentId", async (req: AuthRequest, res: Response) => {
@@ -172,7 +212,8 @@ router.get("/academics/:studentId", async (req: AuthRequest, res: Response) => {
         result.subjects.push({ name: exam.subject.name, obtainedMarks: Number(mark.marks), maxMarks: Number(exam.totalMarks), percentage: exam.totalMarks > 0 ? Math.round((Number(mark.marks) / exam.totalMarks) * 1000) / 10 : 0 });
         resultsByExam.set(key, result);
       }
-      return { id: exam.id, name: exam.name, subject: exam.subject.name, date: exam.examDate.toISOString(), maxMarks: Number(exam.totalMarks), isReleased: released };
+      return { id: exam.id, name: exam.name, subject: exam.subject.name, date: exam.examDate.toISOString(), maxMarks: Number(exam.totalMarks), isReleased: released,
+        obtainedMarks: mark ? Number(mark.marks) : null };
     });
     const results = [...resultsByExam.values()].map(result => {
       const obtained = result.subjects.reduce((sum, subject) => sum + subject.obtainedMarks, 0); const maximum = result.subjects.reduce((sum, subject) => sum + subject.maxMarks, 0);

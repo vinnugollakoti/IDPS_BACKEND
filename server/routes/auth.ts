@@ -109,9 +109,15 @@ router.post("/parent/email-otp/request", legacyOtpEnabled, limitOtpRequests, asy
     }
 });
 
-router.post("/parent/logout", auth, async (_req, res) => {
+router.post("/parent/logout", auth, async (req: AuthRequest, res) => {
     if (res.locals.parentSessionHash) {
-        await prisma.parentDeviceSession.deleteMany({ where: { tokenHash: res.locals.parentSessionHash } });
+        const registrationId = req.body?.registrationId;
+        await prisma.$transaction(async tx => {
+            await tx.parentDeviceSession.deleteMany({ where: { tokenHash: res.locals.parentSessionHash } });
+            if (Number.isSafeInteger(registrationId) && registrationId > 0) {
+                await tx.pushToken.deleteMany({ where: { id: registrationId, userId: req.user.userId } });
+            }
+        });
     }
     return res.sendStatus(204);
 });

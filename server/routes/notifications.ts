@@ -1,3 +1,4 @@
+import { expoBatches } from "../lib/expoBatches";
 import express, { Response } from "express";
 import prisma from "../prisma/client";
 import { resolveAuthUserId } from "../lib/authIdentity";
@@ -23,7 +24,7 @@ const fetchTokensByAudience = async (audience: "PARENTS" | "TEACHERS" | "BOTH") 
   if (audience === "BOTH") {
     // All tokens in the DB regardless of role
     const rows = await prisma.pushToken.findMany({
-      select: { token: true, userId: true, platform: true },
+      select: { token: true, userId: true, platform: true, user: { select: { role: true } } },
     });
     console.log(`[Tokens] BOTH → fetched ${rows.length} token(s) from PushToken table`);
     return rows;
@@ -37,7 +38,7 @@ const fetchTokensByAudience = async (audience: "PARENTS" | "TEACHERS" | "BOTH") 
 
   const rows = await prisma.pushToken.findMany({
     where: { user: { role: { in: roles as any[] } } },
-    select: { token: true, userId: true, platform: true },
+    select: { token: true, userId: true, platform: true, user: { select: { role: true } } },
   });
   console.log(`[Tokens] ${audience} (roles: ${roles.join(", ")}) → fetched ${rows.length} token(s)`);
   return rows;
@@ -213,7 +214,7 @@ router.post("/send-broadcast", auth, async (req: AuthRequest, res: Response) => 
     // ── Build Expo push payloads with Rich Content & High-Level FCM properties ──
     const webTargets = recipientTokens.filter((item) => item.platform === "web");
     const mobileTargets = recipientTokens.filter((item) => item.platform !== "web");
-    const expoPushMessages = mobileTargets
+    const batches = expoBatches(mobileTargets).map(group => group
       .map((r) => r.token.trim())
       .filter(Boolean)
       .map((to) => ({
@@ -239,34 +240,36 @@ router.post("/send-broadcast", auth, async (req: AuthRequest, res: Response) => 
         // This keeps the image available in the notification shade without
         // requiring the app to be opened first.
         ...(cleanImageUrl ? { richContent: { image: cleanImageUrl } } : {}),
-      }));
+      })));
+    const expoPushMessages = batches.flat();
 
     console.log(
       `[Send Broadcast] audience=${validAudience} tokens=${recipientTokens.length} messages=${expoPushMessages.length}`
     );
 
     // ── Dispatch to Expo Push Service ──
-    let pushResponse: any = null;
-    if (expoPushMessages.length > 0) {
+    let pushedToExpo = 0;
+    let mobileFailures = 0;
+    for (const batch of batches) {
       try {
-        console.log(`[Expo Push] Posting ${expoPushMessages.length} message(s) to exp.host...`);
-        const expoRes = await fetch("https://exp.host/--/api/v2/push/send", {
+        const response = await fetch("https://exp.host/--/api/v2/push/send", {
           method: "POST",
           headers: {
-            Accept: "application/json",
-            "Accept-Encoding": "gzip, deflate",
             "Content-Type": "application/json",
+            ...(process.env.EXPO_ACCESS_TOKEN ? { Authorization: `Bearer ${process.env.EXPO_ACCESS_TOKEN}` } : {}),
           },
-          body: JSON.stringify(expoPushMessages),
+          signal: AbortSignal.timeout(10000),
+          body: JSON.stringify(batch),
         });
-        pushResponse = await expoRes.json().catch(() => null);
-        console.log("[Expo Push Response]:", JSON.stringify(pushResponse, null, 2));
-      } catch (pushErr: any) {
-        console.error("[Expo Push Error]:", pushErr?.message);
+        const result = await response.json() as { data?: { status: string }[] };
+        const accepted = response.ok && Array.isArray(result.data) ? result.data.filter(ticket => ticket.status === "ok").length : 0;
+        pushedToExpo += accepted;
+        mobileFailures += batch.length - accepted;
+      } catch {
+        mobileFailures += batch.length;
       }
-    } else {
-      console.warn(`[Send Broadcast] No push tokens found for audience "${validAudience}"`);
     }
+    if (mobileFailures) console.warn("[Expo Push] Unaccepted notifications:", mobileFailures);
 
     let pushedToWeb = 0;
     let webPushFailures = 0;
@@ -306,10 +309,9 @@ router.post("/send-broadcast", auth, async (req: AuthRequest, res: Response) => 
       data: {
         broadcast,
         recipientCount: recipientTokens.length,
-        pushedToExpo: expoPushMessages.length,
+        pushedToExpo, mobileFailures,
         pushedToWeb,
         webPushFailures,
-        expoResponse: pushResponse,
       },
     });
   } catch (err: any) {
@@ -362,7 +364,8 @@ router.post("/notices", auth, async (req: AuthRequest, res: Response) => {
   }
 });
 
-router.get("/notices", auth, async (_req: AuthRequest, res: Response) => {
+router.get("/notices", auth, async (req: AuthRequest, res: Response) => {
+  if (req.user.role === "PARENT") return res.status(403).json({ message: "Use the parent notifications inbox" });
   try {
     const notices = await prisma.notice.findMany({
       orderBy: { createdAt: "desc" },

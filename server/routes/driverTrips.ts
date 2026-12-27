@@ -134,7 +134,7 @@ router.post("/trips/start", async (req: AuthRequest, res: Response) => {
     const webTargets = tokens.filter(item => item.platform === "web");
     if (publicKey && privateKey && webTargets.length) {
       webpush.setVapidDetails(process.env.WEB_PUSH_SUBJECT ?? "mailto:chairman@idps.com", publicKey, privateKey);
-      const payload = JSON.stringify({ title, body, url: "/" });
+      const payload = JSON.stringify({ title, body, type: "BUS_TRIP_STARTED", url: "/" });
       for (const target of webTargets) void (async () => { try { await webpush.sendNotification(JSON.parse(target.token) as PushSubscription, payload, { TTL: 86400 }); } catch (error: any) { console.warn("Bus trip web push failed", error?.message); } })();
     }
     return res.status(201).json({ trip });

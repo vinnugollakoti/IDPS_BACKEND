@@ -1,8 +1,8 @@
+import { expoBatches } from "./expoBatches";
 import webpush, { type PushSubscription } from "web-push";
 import prisma from "../prisma/client";
 import { attendanceReminderCopy, type ReminderEvent } from "./attendanceReminderSchedule";
 
-const expoBatchSize = 100;
 const webConcurrency = 10;
 const tokenPattern = /^(ExpoPushToken|ExponentPushToken)\[[A-Za-z0-9_-]+\]$/;
 
@@ -24,24 +24,23 @@ export async function sendAttendanceReminder(event: ReminderEvent) {
   const payload = { id: event.id, title, body, type: "attendance-reminder", period: event.period, stage: event.kind, url: "/" };
   const tokens = await prisma.pushToken.findMany({
     where: { user: { role: { in: ["TEACHER", "DIRECTOR", "PRINCIPAL", "RECEPTIONIST"] } } },
-    select: { token: true, platform: true },
+    select: { token: true, platform: true, user: { select: { role: true } } },
   });
   return dispatch(tokens, payload, event.validUntil);
 }
 
 export async function sendHolidayNotice(id: number, title: string, body: string) {
-  const tokens = await prisma.pushToken.findMany({ select: { token: true, platform: true } });
+  const tokens = await prisma.pushToken.findMany({ select: { token: true, platform: true, user: { select: { role: true } } } });
   return dispatch(tokens, { id, title, body, type: "holiday", url: "/?noticeId=" + id }, new Date(Date.now()+86400000));
 }
 
-async function dispatch(tokens: {token:string; platform:string | null}[], payload: {title:string;body:string;[key:string]:unknown}, validUntil: Date) {
+async function dispatch(tokens: {token:string; platform:string | null; user:{role:string}}[], payload: {title:string;body:string;[key:string]:unknown}, validUntil: Date) {
   const { title, body } = payload;
   const ttl = () => Math.max(0, Math.floor((+validUntil - Date.now()) / 1000));
   let accepted = 0;
   let failed = 0;
   const expo = tokens.filter(item => item.platform !== "web");
-  for (let start = 0; start < expo.length; start += expoBatchSize) {
-    const group = expo.slice(start, start + expoBatchSize);
+  for (const group of expoBatches(expo)) {
     const eligible = group.filter(item => tokenPattern.test(item.token));
     failed += group.length - eligible.length;
     if (!eligible.length) continue;
