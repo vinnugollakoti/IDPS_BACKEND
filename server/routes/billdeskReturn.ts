@@ -17,16 +17,17 @@ router.post(
   async (req, res) => {
     const payload = req.body?.transaction_response;
     let event;
-    if (typeof payload === "string" && payload) {
+    if (payload !== undefined && payload !== "") {
+      if (typeof payload !== "string") return res.sendStatus(400);
       try {
         event = await unseal(payload, true);
       } catch { return res.sendStatus(400); }
       if (event?.mercid !== keys().merchant || typeof event.orderid !== "string") return res.sendStatus(400);
     }
-    // A signed, short-lived browser cookie can restore navigation on cancellation.
-    // A browser close can request verification but cannot release a reservation.
-    const cookie = readReturnState(req.get("cookie")?.match(/(?:^|;\s*)idps_bd=([^;]+)/)?.[1]);
-    const orderId = event?.orderid ?? (req.body?.terminal_state === "111" ? cookie?.orderId : null);
+    // Tabs share cookies. Never infer the cancelled order from the last tab opened.
+    const cookie = event ? null : readReturnState(req.get("cookie")?.match(/(?:^|;\s*)idps_bd=([^;]+)/)?.[1]);
+    const orderId = event?.orderid ?? (cookie && req.body?.terminal_state === "111" &&
+      req.body.orderid === cookie.orderId ? cookie.orderId : null);
     if (!orderId) return res.status(400).send("Return to School fees to check your payment.");
     const order = await db.billDeskUatOrder.findUnique({where: {id: orderId}});
     if (!order || order.merchantId !== keys().merchant || (event && !matchesOrder(event, order))) return res.sendStatus(400);
@@ -34,9 +35,10 @@ router.post(
       await db.billDeskExchange.createMany({
         data: [await callbackEvidence("return", order.id, payload)], skipDuplicates: true,
       });
-    } else if (cookie?.orderId === order.id && cookie.feeId === order.feeId &&
-               cookie.studentId === order.studentId && (!req.body.orderid || req.body.orderid === order.id) &&
-               await requestCheckoutClose(order.id)) {
+    } else if (!cookie || cookie.feeId !== order.feeId || cookie.studentId !== order.studentId ||
+               cookie.channel !== order.channel) {
+      return res.sendStatus(400);
+    } else if (await requestCheckoutClose(order.id)) {
       void checkOrderNow(order.id, true).catch(() => console.warn("Checkout close verification deferred"));
     }
     const destination = {

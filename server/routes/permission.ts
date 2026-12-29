@@ -180,6 +180,7 @@ router.post("/update", auth, async (req: AuthRequest, res: Response) => {
       "whatsapp",
       "spending",
       "complaints",
+      "bus",
       "downloads",
       "profile",
     ];

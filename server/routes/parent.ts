@@ -245,9 +245,16 @@ router.get("/fees/:studentId", async (req: AuthRequest, res: Response) => {
     if (!Number.isSafeInteger(studentId) || studentId < 1) return res.status(400).json({ message: "Invalid student id" });
     if (!linked) return res.status(403).json({ message: "Student is not linked to this parent account" });
     const fees = await prisma.fee.findMany({ where: { studentId }, include: { payments: { where: { status: "SUCCESS" }, orderBy: { createdAt: "desc" }, select: { id: true, amount: true, method: true, status: true, createdAt: true } } }, orderBy: [{ academicYear: "desc" }, { type: "asc" }] });
-    const items = fees.map(fee => { const paid = fee.payments.reduce((sum, payment) => sum + Number(payment.amount), 0); return { id: fee.id, title: fee.title || fee.type.replaceAll("_", " "), type: fee.type, academicYear: fee.academicYear, total: Number(fee.total), paid, due: Math.max(0, Number(fee.total) - paid), payments: fee.payments.map(payment => ({ id: payment.id, amount: Number(payment.amount), method: payment.method, paidAt: payment.createdAt.toISOString(), receiptUrl: `/parent/fees/${studentId}/receipts/${payment.id}` })) }; });
-    const total = items.reduce((sum, item) => sum + item.total, 0); const paid = items.reduce((sum, item) => sum + item.paid, 0);
-    return res.json({ studentId, summary: { total, paid, due: Math.max(0, total - paid) }, fees: items });
+    const items = fees.map(fee => {
+      const paidPaise = fee.payments.reduce((sum, payment) => sum + payment.amount.times(100).round().toNumber(), 0);
+      const due = Math.max(0, fee.total.times(100).toNumber() - paidPaise) / 100;
+      return { id:fee.id, title:fee.title || fee.type.replaceAll("_"," "), type:fee.type,
+        academicYear:fee.academicYear, total:Number(fee.total), paid:paidPaise/100, due,
+        payments:fee.payments.map(payment => ({id:payment.id,amount:Number(payment.amount),method:payment.method,
+          paidAt:payment.createdAt.toISOString(),receiptUrl:`/parent/fees/${studentId}/receipts/${payment.id}`})) };
+    });
+    const sum = (key:"total"|"paid"|"due") => items.reduce((n,item)=>n+Math.round(item[key]*100),0)/100;
+    return res.set("Cache-Control","private, no-store").json({studentId, summary:{total:sum("total"),paid:sum("paid"),due:sum("due")},fees:items});
   } catch (error) { console.error("GET /parent/fees", error); return res.status(500).json({ message: "Could not fetch student fee details" }); }
 });
 
@@ -255,9 +262,13 @@ router.get("/fees/:studentId/receipts/:paymentId", async (req: AuthRequest, res:
   try {
     const studentId = Number(req.params.studentId); const paymentId = Number(req.params.paymentId); const linked = await getLinkedStudent(req, studentId);
     if (!linked) return res.status(403).json({ message: "Student is not linked to this parent account" });
-    const payment = await prisma.payment.findFirst({ where: { id: paymentId, status: "SUCCESS", fee: { studentId } }, include: { fee: true } });
+    const payment = await prisma.payment.findFirst({ where: { id: paymentId, status: "SUCCESS", fee: { studentId } }, include: { fee: true, receipts:{orderBy:{revision:"desc"},take:1} } });
     if (!payment) return res.status(404).json({ message: "A verified receipt was not found" });
-    const pdf = await pdfReceipt(["IDPS KOVVUR - FEE RECEIPT", `Student: ${linked.student.name}`, `Fee: ${payment.fee.title || payment.fee.type}`, `Academic year: ${payment.fee.academicYear}`, `Amount paid: ₹${Number(payment.amount).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})}`, `Payment method: ${payment.method}`, `Payment date: ${payment.createdAt.toISOString().slice(0, 10)}`, `Receipt reference: IDPS-${payment.id}`]);
+    const receipt = payment.receipts[0];
+    const snapshot = receipt?.snapshot as Record<string, string> | undefined;
+    const ref = "IDPS-" + payment.id + (receipt && receipt.revision > 1 ? "-R" + receipt.revision : "");
+    res.set("Cache-Control","private, no-store");
+    const pdf = await pdfReceipt(["IDPS KOVVUR - FEE RECEIPT", `Student: ${snapshot?.studentName ?? linked.student.name}`, `Fee: ${snapshot?.feeTitle || payment.fee.title || payment.fee.type}`, `Academic year: ${snapshot?.academicYear ?? payment.fee.academicYear}`, `Amount paid: ₹${Number(snapshot?.amount ?? payment.amount).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2})}`, `Payment method: ${snapshot?.method ?? payment.method}`, `Payment date: ${(snapshot?.date ?? payment.createdAt.toISOString()).slice(0, 10)}`, `Receipt reference: ${ref}`]);
     res.setHeader("Content-Type", "application/pdf"); res.setHeader("Content-Disposition", `attachment; filename="IDPS-receipt-${payment.id}.pdf"`); res.setHeader("Content-Length", pdf.length);
     return res.send(pdf);
   } catch (error) { console.error("GET fee receipt", error); return res.status(500).json({ message: "Could not prepare fee receipt" }); }

@@ -1,11 +1,13 @@
+import { createHash } from "node:crypto";
 import { Prisma } from "../generated/prisma/client";
 import db from "../prisma/client";
-import { matchesOrder, transactionFields } from "./billdeskEvidence";
-import { retrievePayload, gatewayRequest, GatewayError, istDate, keys, readArchive, unseal } from "./billdeskGateway";
+import { latePayment, matchesOrder, referenceConflict, transactionFields } from "./billdeskEvidence";
+import { identifier, retrievePayload, gatewayRequest, GatewayError, istDate, keys, readArchive, unseal } from "./billdeskGateway";
 import type { BillDeskUatOrder } from "../generated/prisma/client";
 
 const hour = 3600000;
 const minute = 60000;
+const queuedRefund = "UAT refund awaiting verification";
 const fastInquiry = () => new Date(Date.now() + 20_000);
 export const afterHour = () => new Date(Date.now() + hour);
 const working = [
@@ -16,6 +18,7 @@ const working = [
   "REVIEW",
   "REFUND_PENDING",
   "RETRY_ALLOWED",
+  "SUCCESS",
 ];
 export const isEnabled = () => process.env.BILLDESK_UAT_ENABLED === "true";
 function nextInquiry(order: BillDeskUatOrder) {
@@ -56,9 +59,10 @@ export async function requestCheckoutClose(id: string) {
 
 // A single lookup can race payment initiation. Verify a separate, earlier
 // response using the archived wire message, not the HTTP status alone.
-async function priorMissingTransaction(orderId: string, before: Date) {
+async function priorMissingTransaction(orderId: string, before: Date, trace: string) {
   const row = await db.billDeskExchange.findFirst({
-    where: { orderId, source: "transactions/get", httpStatus: 404, createdAt: { lt: before } },
+    where: { orderId, source: "transactions/get", httpStatus: 404, createdAt: { lt: before },
+      id: { not: trace, startsWith: trace[0] } },
     orderBy: { createdAt: "desc" }, select: { responseBody: true },
   });
   if (!row?.responseBody) return false;
@@ -69,13 +73,27 @@ async function priorMissingTransaction(orderId: string, before: Date) {
 }
 
 async function reconcile(order: BillDeskUatOrder) {
+  if (order.status === "REVIEW" && order.reason === referenceConflict) return;
   if (order.merchantId !== keys().merchant)
     throw new Error("Merchant configuration changed");
   const signal = await matchingSuccess(order);
+  if (signal && ((order.authStatus === "0300" && order.transactionId !== signal.transactionId) ||
+      await db.billDeskWebhookEvent.findFirst({ where: {
+        verifiedWebhook: true, merchantId: order.merchantId, orderId: order.id, authStatus: "0300",
+        transactionId: { not: signal.transactionId },
+      }, select: { eventKey: true } }))) {
+    await db.billDeskUatOrder.updateMany({ where: leaseWhere(order), data: {
+      status: "REVIEW", reason: referenceConflict, nextCheck: null, verificationLeaseUntil: null,
+    } });
+    return;
+  }
   const started = Date.now();
+  // Separate explicit-close probes from ordinary refreshes. A pre-close
+  // missing result cannot serve as the first cancellation verification.
+  const trace = (order.status === "CANCEL_REQUESTED" ? "C" : "Q") + identifier();
   let txn;
   try {
-    txn = await gatewayRequest("transactions/get", retrievePayload(order.merchantId, order.id));
+    txn = await gatewayRequest("transactions/get", retrievePayload(order.merchantId, order.id), trace);
   } catch (error) {
     // TRNFE0001 is the signed Retrieve response for a missing transaction.
     // Never unlock on a generic HTTP error, mere timeout or known transaction.
@@ -93,7 +111,7 @@ async function reconcile(order: BillDeskUatOrder) {
       ]}, select:{id:true}})
     ) {
       const open = order.status === "PENDING" && !abandoned;
-      if (open || !await priorMissingTransaction(order.id, new Date(started - 10_000))) {
+      if (open || !await priorMissingTransaction(order.id, new Date(started - 10_000), trace)) {
         // An open checkout without a transaction is normal, not a connection error.
         const next = open ? Math.min(Date.now() + (age < 5 * minute ? minute : 5 * minute),
           order.createdAt.getTime() + hour) : Date.now() + 10_000;
@@ -125,7 +143,9 @@ async function reconcile(order: BillDeskUatOrder) {
   }
 
   // Never associate an unrelated response with a student's fee.
-  if (!matchesOrder(txn, order) || (signal && txn.transactionid !== signal.transactionId))
+  if (!matchesOrder(txn, order) || (signal && txn.transactionid !== signal.transactionId) ||
+      ((order.authStatus === "0300" || order.status === "SUCCESS" || order.status === "REFUND_PENDING") &&
+       order.transactionId && txn.transactionid !== order.transactionId))
     throw new Error("Transaction mismatch");
   const update = (
     data: Parameters<typeof db.billDeskUatOrder.updateMany>[0]["data"],
@@ -140,7 +160,7 @@ async function reconcile(order: BillDeskUatOrder) {
     // A post-webhook inquiry provides audit evidence, never a second posting.
     const consistent = txn.auth_status === "0300" && txn.transactionid === order.transactionId;
     await update({
-      nextCheck: consistent ? null : afterHour(),
+      nextCheck: consistent ? new Date(Date.now() + 24 * hour) : afterHour(),
       reason: consistent ? null : "Gateway results differ. Contact the school for review.",
       ...(!order.transactionDate && consistent ? transactionFields(txn) : {}),
     });
@@ -157,12 +177,20 @@ async function reconcile(order: BillDeskUatOrder) {
     const full = total === Math.round(Number(txn.amount) * 100);
     await update({
       status: full ? "REFUNDED" : "REFUND_PENDING",
+      transactionId: txn.transactionid,
       reason: full
         ? "Test transaction refunded"
         : "Verify partial or pending refund",
       nextCheck: full ? null : afterHour(),
       ...(full ? { reservedFeeId: null } : {}),
     });
+    return;
+  }
+  // A previously observed partial refund is not permission to issue a new one.
+  // Only the pre-dispatch state can recover, after a fresh matching inquiry.
+  if (order.status === "REFUND_PENDING" &&
+      (order.reason !== queuedRefund || txn.auth_status !== "0300" || !signal || !order.webhookConfirmedAt)) {
+    await update({ nextCheck: afterHour() });
     return;
   }
   if (txn.auth_status === "0399") {
@@ -210,7 +238,8 @@ async function reconcile(order: BillDeskUatOrder) {
     await update({
       ...pendingFields,
       nextCheck: fast ? fastInquiry() : nextInquiry(order),
-      reason: latestSignal || order.authStatus === "0300"
+      reason: order.status === "REVIEW" && order.reason === latePayment ? latePayment
+        : latestSignal || order.authStatus === "0300"
         ? "BillDesk reported completion. We are waiting for independent confirmation. Do not pay again yet."
         : "BillDesk has not confirmed this payment yet. Do not pay again while verification is pending.",
     });
@@ -226,20 +255,38 @@ async function reconcile(order: BillDeskUatOrder) {
     return;
   }
   // A released or excess payment may only be refunded after a matching webhook.
-  // Once submitted, poll rather than risk issuing a second refund.
-  if (order.status === "REFUND_PENDING" || await db.billDeskExchange.findFirst({
-    where: {orderId: order.id, source: "refunds/create"}, select: {id:true},
-  })) {
-    await update({ nextCheck: afterHour(), reason: "Refund awaiting verification. Contact the school if it remains pending." });
+  // gatewayRequest inserts its exchange BEFORE fetch. Even a row without a
+  // response means delivery is uncertain: never submit again automatically.
+  const attempt = await db.billDeskExchange.findFirst({
+    where: {orderId: order.id, source: "refunds/create"}, select: {httpStatus:true},
+  });
+  if (attempt) {
+    const rejected = attempt.httpStatus !== null && attempt.httpStatus >= 400 && attempt.httpStatus < 500;
+    await update({
+      status: rejected ? "REVIEW" : "REFUND_PENDING", nextCheck: afterHour(),
+      reason: rejected ? "Refund request rejected. School review required."
+        : "Refund awaiting verification. Contact the school if it remains pending.",
+    });
+    return;
+  }
+  // A generic manual review (including conflicting results) isn't a refund instruction.
+  if (order.status !== "REFUND_PENDING" && !(order.status === "REVIEW" && order.reason === latePayment)) {
+    await update({ nextCheck: afterHour() });
     return;
   }
   if (!txn.transaction_date) throw new Error("Missing transaction date");
   const ref = "R" + order.id;
-  const queued = await update({
-    status: "REFUND_PENDING",
-    transactionId: txn.transactionid,
-    nextCheck: new Date(Date.now() + 5 * 60000),
-    reason: "UAT refund awaiting verification",
+  // Keep the lease through dispatch. A deterministic exchange primary key
+  // also fences a stalled sender that resumes after its lease expired.
+  const refundTrace = createHash("sha256").update("refund:" + order.id).digest("hex").slice(0, 32);
+  const queued = await db.billDeskUatOrder.updateMany({
+    where: { ...leaseWhere(order), verificationLeaseUntil: { equals: order.verificationLeaseUntil, gt: new Date() } },
+    data: {
+      status: "REFUND_PENDING",
+      transactionId: txn.transactionid,
+      nextCheck: new Date(Date.now() + 5 * minute),
+      reason: queuedRefund,
+    },
   });
   if (!queued.count) return;
   await gatewayRequest(
@@ -254,6 +301,7 @@ async function reconcile(order: BillDeskUatOrder) {
       currency: "356",
       merc_refund_ref_no: ref,
     },
+    refundTrace,
   );
 }
 
@@ -299,6 +347,10 @@ export async function checkDueOrders() {
         where: { merchantId: keys().merchant, status: "SUCCESS", reservedFeeId: { not: null }, transactionId: { not: null } },
         data: { reservedFeeId: null },
       });
+      await db.billDeskUatOrder.updateMany({
+        where: { merchantId: keys().merchant, status: "SUCCESS", nextCheck: null, transactionId: { not: null } },
+        data: { nextCheck: new Date() },
+      });
       releasedLegacySuccesses = true;
     }
     await db.billDeskUatOrder.updateMany({
@@ -309,7 +361,8 @@ export async function checkDueOrders() {
       data: { checkoutHash: null, checkoutData: Prisma.DbNull },
     });
     const rows = await db.billDeskUatOrder.findMany({
-      where: { status: { in: [...working, "SUCCESS"] }, nextCheck: { lte: new Date() } },
+      where: { merchantId: keys().merchant, status: { in: working }, nextCheck: { lte: new Date() },
+        OR: [{ verificationLeaseUntil: null }, { verificationLeaseUntil: { lte: new Date() } }] },
       orderBy: { nextCheck: "asc" },
       take: 30,
     });
@@ -328,7 +381,7 @@ export async function checkDueOrders() {
       if (!claimed.length) continue;
       if (
         process.env.BILLDESK_UAT_AUTO_CANCEL === "true" &&
-        row.status !== "CANCELLED" && row.status !== "FAILED" &&
+        !["CANCELLED", "FAILED", "SUCCESS", "REFUND_PENDING"].includes(row.status) &&
         !(["CANCEL_REQUESTED", "PENDING"].includes(row.status) && !row.authStatus && !row.transactionId) &&
         istDate(row.createdAt).slice(0, 10) !== istDate(new Date()).slice(0, 10) &&
         !await matchingSuccess(row)
