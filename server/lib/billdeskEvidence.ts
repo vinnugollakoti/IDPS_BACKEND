@@ -3,6 +3,9 @@ import { Prisma, type BillDeskUatOrder } from "../generated/prisma/client";
 import db from "../prisma/client";
 import { archive, keys } from "./billdeskGateway";
 
+export const referenceConflict = "Gateway references differ. Contact the school before paying again.";
+export const latePayment = "Late or excess payment. Checking refund status.";
+
 export function matchesOrder(event: any, order: BillDeskUatOrder) {
   return event?.objectid === "transaction" && event.currency === "356" &&
     event.mercid === order.merchantId && event.orderid === order.id &&
@@ -47,17 +50,20 @@ export async function recordBillDeskTransaction(event: any, raw: string): Promis
       eventKey, verifiedWebhook: true, merchantId: order.merchantId, orderId: order.id,
       transactionId: fields.transactionId, authStatus: fields.authStatus, amount: order.amount, currency: "356",
     }], skipDuplicates: true});
-    if (!inserted.count || ["SUCCESS", "REFUNDED", "REFUND_PENDING"].includes(order.status)) return true;
+    if (order.status === "REVIEW" && order.reason === referenceConflict) return true;
     const success = fields.authStatus === "0300";
     const failed = fields.authStatus === "0399";
-    if (!success && (order.authStatus === "0300" || order.status === "FAILED")) return true;
-    if (success && order.authStatus === "0300" && order.transactionId !== fields.transactionId) {
+    const settled = ["SUCCESS", "REFUNDED", "REFUND_PENDING"].includes(order.status);
+    if (success && (settled || order.authStatus === "0300" || order.webhookConfirmedAt) &&
+        order.transactionId !== fields.transactionId) {
       await tx.billDeskUatOrder.update({where: {id: order.id}, data: {
         status: "REVIEW", nextCheck: null, verificationLeaseUntil: null,
-        reason: "Gateway references differ. Contact the school before paying again.",
+        reason: referenceConflict,
       }});
       return true;
     }
+    if (!inserted.count || settled) return true;
+    if (!success && (order.authStatus === "0300" || order.status === "FAILED")) return true;
     if (!success && !failed && !order.reservedFeeId) return true;
     const common = { ...fields, nextCheck: new Date(), checkoutHash: null, checkoutData: Prisma.DbNull, verificationLeaseUntil: null };
     if (success) {
@@ -68,7 +74,7 @@ export async function recordBillDeskTransaction(event: any, raw: string): Promis
       await tx.billDeskUatOrder.update({where: {id: order.id}, data: {
         ...common, webhookConfirmedAt: new Date(),
         ...(eligible ? {status: "SUCCESS", reservedFeeId: null, reason: null}
-          : {status: "REVIEW", reason: "Late or excess payment. Checking refund status."}),
+          : {status: "REVIEW", reason: latePayment}),
       }});
     } else {
       await tx.billDeskUatOrder.update({where: {id: order.id}, data: {

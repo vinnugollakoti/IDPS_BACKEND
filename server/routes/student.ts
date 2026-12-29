@@ -1,3 +1,4 @@
+import { checkBalance, issueReceipt, ledgerError, staffWrite } from "../lib/feeLedger";
 import { parsePaymentDate } from '../lib/paymentDate';
 import { assignedClasses } from "../lib/teacherClassScope";
 import express, {Request, Response} from "express";
@@ -844,6 +845,8 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
             ? req.body.academicYear.trim()
             : "2026-2027";
         const targetClassId = req.body.classId ? Number(req.body.classId) : null;
+        if (!validAcademicYear(academicYear) || (targetClassId !== null && (!Number.isSafeInteger(targetClassId) || targetClassId <= 0)))
+            return res.status(400).json({message:"Invalid academic year or class."});
         const items = Array.isArray(req.body.items) ? req.body.items : [];
 
         if (!items.length) {
@@ -891,24 +894,9 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                 let matchMethod = "MANUAL";
                 let confidence = 1.0;
 
-                if (item.studentId && Number.isInteger(Number(item.studentId))) {
-                    const sid = Number(item.studentId);
-                    matchedStudent = candidateStudents.find((s) => s.id === sid) || null;
-                    if (!matchedStudent) {
-                        matchedStudent = await prisma.student.findUnique({
-                            where: { id: sid },
-                            select: {
-                                id: true,
-                                name: true,
-                                admissionno: true,
-                                classId: true,
-                                address: true,
-                            },
-                        });
-                    }
-                }
-
-                if (!matchedStudent) {
+                if (item.studentId != null && item.studentId !== "") {
+                    matchedStudent = candidateStudents.find(s => s.id === Number(item.studentId)) ?? null;
+                } else {
                     const matchRes = matchStudentRecord(
                         item.studentName || item.excelStudentName,
                         item.parentContact || item.excelParentPhone,
@@ -940,50 +928,43 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
 
             try {
                 await prisma.$transaction(async (tx) => {
-                    const paymentCache = new Map<number, Awaited<ReturnType<typeof tx.payment.findMany>>>();
-                    const syncPayment = async (feeId: number, amount: number, noteLabel: string, receipt?: string) => {
-                    if (!amount || amount <= 0) return;
-                    const screenshotNote = receipt ? `${noteLabel} | Receipt: ${receipt}` : noteLabel;
-
-                    let existingPayments = paymentCache.get(feeId);
-                    if (!existingPayments) {
-                        existingPayments = await tx.payment.findMany({ where: { feeId } });
-                        paymentCache.set(feeId, existingPayments);
+                const touched = new Set<number>();
+                const importedAmount = (value: unknown) => {
+                    if (value == null || value === "" || value === 0 || (typeof value === "string" && /^0+(\.0{1,2})?$/.test(value.trim()))) return 0;
+                    const amount = parsePositiveMoney(value);
+                    if (amount === null) throw ledgerError("Invalid imported amount. Check the amount and decimal places.");
+                    return amount;
+                };
+                const syncPayment = async (feeId: number, amount: number, note: string, receipt: string) => {
+                    // The source is a term total, not an instruction to adjust a staff payment.
+                    const slot = note.split(" | ")[0];
+                    const importKey = JSON.stringify([feeId, slot, receipt]);
+                    const screenshot = receipt ? `${note} | Receipt: ${receipt}` : note;
+                    const payments = await tx.payment.findMany({where:{feeId}});
+                    const matches = payments.filter(p => p.importKey === importKey ||
+                        (!p.importKey && p.verifiedById === null && p.screenshot === screenshot));
+                    if (matches.length) {
+                        const previous = matches[0];
+                        if (matches.length !== 1 || previous.status !== "SUCCESS" || !previous.amount.eq(amount))
+                            throw ledgerError("Conflicting imported receipt for " + slot + ". Review the ledger first.");
+                        return;
                     }
-
-                    const existingMatch = existingPayments.find(
-                        (p) => p.screenshot && p.screenshot.includes(noteLabel)
-                    );
-
-                    if (existingMatch) {
-                        if (Number(existingMatch.amount) !== amount) {
-                            const updated = await tx.payment.update({
-                                where: { id: existingMatch.id },
-                                data: { amount, screenshot: screenshotNote },
-                            });
-                            existingPayments.splice(existingPayments.indexOf(existingMatch), 1, updated);
-                        }
-                    } else {
-                        const created = await tx.payment.create({
-                            data: {
-                                feeId,
-                                amount,
-                                method: "CASH",
-                                status: "SUCCESS",
-                                screenshot: screenshotNote,
-                                verifiedAt: new Date(),
-                            },
-                        });
-                        existingPayments.push(created);
-                        rowPaymentsRecorded++;
-                    }
+                    if (payments.some(p => p.screenshot?.split(" | ")[0] === slot ||
+                        p.importKey?.startsWith(JSON.stringify([feeId,slot]).slice(0,-1) + ",")))
+                        throw ledgerError("Existing term has a different receipt or route. Reconcile " + slot + " before importing.");
+                    await checkBalance(tx, feeId, amount);
+                    const created = await tx.payment.create({data:{
+                        feeId, amount, method:"CASH", status:"SUCCESS", screenshot, importKey, verifiedAt:new Date(),
+                    }});
+                    await issueReceipt(tx, created);
+                    rowPaymentsRecorded++;
                 };
 
                 // A. TUITION FEE
-                const tuitionTotal = Number(item.tuitionFee) || 0;
-                const t1 = Number(item.term1TuitionPaid) || 0;
-                const t2 = Number(item.term2TuitionPaid) || 0;
-                const t3 = Number(item.term3TuitionPaid) || 0;
+                const tuitionTotal = importedAmount(item.tuitionFee);
+                const t1 = importedAmount(item.term1TuitionPaid);
+                const t2 = importedAmount(item.term2TuitionPaid);
+                const t3 = importedAmount(item.term3TuitionPaid);
 
                 if (tuitionTotal > 0 || (t1 + t2 + t3) > 0) {
                     const finalTuitionTotal = tuitionTotal > 0 ? tuitionTotal : (t1 + t2 + t3);
@@ -1007,6 +988,7 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                             total: finalTuitionTotal,
                         },
                     });
+                    touched.add(feeRecord.id);
                     rowFeesUpserted++;
                     feesProcessed.push(`TUITION (₹${finalTuitionTotal})`);
 
@@ -1016,9 +998,9 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                 }
 
                 // B. BUS / TRANSPORT FEE
-                const transFee = Number(item.transportFee) || 0;
-                const transT1 = Number(item.transportTerm1Paid) || 0;
-                const transT2 = Number(item.transportTerm2Paid) || 0;
+                const transFee = importedAmount(item.transportFee);
+                const transT1 = importedAmount(item.transportTerm1Paid);
+                const transT2 = importedAmount(item.transportTerm2Paid);
                 const place = item.place || item.transportPlace || "";
 
                 if (transFee > 0 || (transT1 + transT2) > 0) {
@@ -1043,6 +1025,7 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                             total: finalTransTotal,
                         },
                     });
+                    touched.add(feeRecord.id);
                     rowFeesUpserted++;
                     feesProcessed.push(`TRANSPORT (₹${finalTransTotal})`);
 
@@ -1052,12 +1035,12 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                 }
 
                 // C. BOOKS & UNIFORM FEE
-                const booksFee = Number(item.booksFee) || 0;
-                const booksPaid = Number(item.booksPaid) || 0;
-                const extraUniform = Number(item.extraUniform) || 0;
+                const booksFee = importedAmount(item.booksFee);
+                const booksPaid = importedAmount(item.booksPaid);
+                const extraUniform = importedAmount(item.extraUniform);
 
                 if (booksFee > 0 || booksPaid > 0 || extraUniform > 0) {
-                    const finalBooksTotal = (booksFee || 0) + (extraUniform || 0);
+                    const finalBooksTotal = (booksFee || booksPaid) + extraUniform;
                     const feeRecord = await tx.fee.upsert({
                         where: {
                             studentId_type_academicYear_categoryKey: {
@@ -1078,6 +1061,7 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                             total: finalBooksTotal,
                         },
                     });
+                    touched.add(feeRecord.id);
                     rowFeesUpserted++;
                     feesProcessed.push(`BOOKS_UNIFORM (₹${finalBooksTotal})`);
 
@@ -1093,7 +1077,7 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                 }
 
                 // D. REGISTRATION FEE
-                const regPaid = Number(item.regFeePaid) || 0;
+                const regPaid = importedAmount(item.regFeePaid);
                 if (regPaid > 0) {
                     const feeRecord = await tx.fee.upsert({
                         where: {
@@ -1115,11 +1099,14 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                             total: regPaid,
                         },
                     });
+                    touched.add(feeRecord.id);
                     rowFeesUpserted++;
                     feesProcessed.push(`REGISTRATION (₹${regPaid})`);
 
                     await syncPayment(feeRecord.id, regPaid, "Admission & Registration Fee", receiptStr);
                 }
+
+                for (const feeId of touched) await checkBalance(tx, feeId, 0);
 
                 // Update student address if missing and place is provided
                 if (place && (!matchedStudent.address || matchedStudent.address.trim() === "")) {
@@ -1143,12 +1130,12 @@ router.post("/fee/bulk-ingest-portal", auth, async (req: AuthRequest, res: Respo
                     feesProcessed,
                 });
             } catch (studentErr: any) {
-                console.error(`Error processing fees for student ${matchedStudent.name}:`, studentErr);
+                results.unmatchedCount++;
                 results.unmatchedRecords.push({
                     rowNumber: i + 1,
                     excelStudentName: matchedStudent.name,
                     excelParentPhone: item.parentContact || item.excelParentPhone,
-                    reason: studentErr?.message || "Failed to update student fee in database",
+                    reason: studentErr?.statusCode ? studentErr.message : "Failed to update student fee in database",
                 });
             }
         }
@@ -1222,17 +1209,26 @@ router.post("/create-fee", auth, async(req: AuthRequest, res: Response) => {
         const displayTitle = feeTypeEnum === "TRANSPORT" && /^bus( fee)?$/i.test(feeTitle) ? "Transport Fee" : feeTitle;
         const academicYearKey = academicYear.trim();
         const identity = {studentId:parsedStudentId, type:feeTypeEnum, academicYear:academicYearKey, categoryKey:feeCategoryKey(feeTypeEnum, displayTitle)};
-        const result = await prisma.fee.upsert({
-            where:{studentId_type_academicYear_categoryKey:identity},
-            create:{...identity,title:displayTitle,total:parsedTotal},
-            update:{total:{increment:parsedTotal}},
-            include:{student:true,payments:{include:{verifiedBy:true}}},
-        });
-
-        const studentInfo = await prisma.student.findUnique({
-            where: { id: Number(studentId) },
-            select: { id: true, name: true, admissionno: true }
-        });
+        const actor = resolveAuthUserId(req.user);
+        if (!actor) return res.status(401).json({message:"Invalid token payload"});
+        const include = {student:true, payments:{include:{verifiedBy:{select:{id:true,name:true}}}}} as const;
+        const {record:result, replay} = await prisma.$transaction(tx => staffWrite(
+            tx, actor, "fee", req.body.requestId, [identity, displayTitle, parsedTotal],
+            async () => {
+                // Prisma upserts with nested reads may otherwise race during first creation.
+                await tx.$queryRaw`SELECT id FROM "Student" WHERE id = ${parsedStudentId} FOR UPDATE`;
+                return tx.fee.upsert({
+                    where:{studentId_type_academicYear_categoryKey:identity},
+                    create:{...identity,title:displayTitle,total:parsedTotal},
+                    update:{total:{increment:parsedTotal}}, include,
+                });
+            },
+            id => tx.fee.findUnique({where:{id},include}),
+        ));
+        serverCache.invalidate("get-fees");
+        serverCache.invalidate("get-students");
+        if (replay) return res.json({message:"Fee already saved", data:result, replay});
+        const studentInfo = result.student;
         const studentNameStr = studentInfo ? `${studentInfo.name} (#${studentInfo.admissionno || studentInfo.id})` : `Student ID #${studentId}`;
 
         await logAudit({
@@ -1244,14 +1240,11 @@ router.post("/create-fee", auth, async(req: AuthRequest, res: Response) => {
             entityId: result.id,
         });
 
-        serverCache.invalidate("get-fees");
-        serverCache.invalidate("get-students");
-
         return res.json({message: "Fee bill saved successfully", data: result});
 
     } catch (error: any) {
-        console.error("Error creating fee:", error);
-        return res.status(500).json({message: error?.message || "Error creating Fee bill"});
+        if (error.statusCode) return res.status(error.statusCode).json({message:error.message});
+        return res.status(500).json({message:"Could not create fee bill."});
     }
 });
 
@@ -1359,38 +1352,32 @@ router.post("/create-payment", auth, async(req: AuthRequest, res: Response) => {
         }
         const noteText = noteParts.length > 0 ? noteParts.join(' | ') : undefined;
 
-        const payment = await prisma.$transaction(async (tx) => {
-            // Serialize payments for the same fee so two simultaneous requests
-            // cannot both observe the same remaining balance and over-collect.
-            await tx.$queryRaw`SELECT "id" FROM "Fee" WHERE "id" = ${parsedFeeId} FOR UPDATE`;
-            const fee = await tx.fee.findUnique({ where: { id: parsedFeeId }, include: { payments: { select: { amount: true, status: true } } } });
-            if (!fee) throw Object.assign(new Error("Fee record not found."), { statusCode: 404 });
-            if (normalizedStatus === "SUCCESS") {
-                const paid = fee.payments.filter((item) => item.status === "SUCCESS").reduce((sum, item) => sum + Number(item.amount), 0);
-                const remaining = Math.max(0, Number(fee.total) - paid);
-                if (parsedAmount > remaining + 0.005) {
-                    throw Object.assign(new Error(`Payment exceeds the remaining balance of ₹${remaining.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.`), { statusCode: 422 });
-                }
-            }
-            return tx.payment.create({
-                data: {
-                    feeId: parsedFeeId,
-                    amount: parsedAmount,
-                    method: normalizedMethod as any,
-                    status: normalizedStatus as any,
-                    screenshot: noteText,
-                    verifiedById: authUserId,
-                    verifiedAt: effectiveDate,
-                    createdAt: effectiveDate,
-                },
-                include: { fee: true, verifiedBy: true },
-            });
-        });
-
-        const feeWithStudent = await prisma.fee.findUnique({
-            where: { id: Number(targetFeeId) },
-            include: { student: true }
-        });
+        const include = {fee:{include:{student:{select:{name:true,admissionno:true,id:true}}}},verifiedBy:{select:{id:true,name:true}}} as const;
+        const verified = normalizedStatus === "SUCCESS";
+        const {record:payment, replay} = await prisma.$transaction(tx => staffWrite(
+            tx, authUserId, "payment", req.body.requestId,
+            [parsedFeeId, parsedAmount, normalizedMethod, normalizedStatus, noteText, paymentDate ?? date],
+            async () => {
+                const locked = await tx.$queryRaw<{id:number}[]>`SELECT "id" FROM "Fee" WHERE "id" = ${parsedFeeId} FOR UPDATE`;
+                if (!locked.length) throw ledgerError("Fee record not found.", 404);
+                if (verified) await checkBalance(tx, parsedFeeId, parsedAmount);
+                const created = await tx.payment.create({
+                    data: {
+                        feeId:parsedFeeId, amount:parsedAmount, method:normalizedMethod as "CASH" | "ONLINE",
+                        status:normalizedStatus as "SUCCESS" | "PENDING" | "REJECTED", screenshot:noteText,
+                        verifiedById:verified ? authUserId : null, verifiedAt:verified ? new Date() : null,
+                        createdAt:effectiveDate,
+                    }, include,
+                });
+                await issueReceipt(tx, created);
+                return created;
+            },
+            id => tx.payment.findUnique({where:{id},include}),
+        ));
+        serverCache.invalidate("get-fees");
+        serverCache.invalidate("get-students");
+        if (replay) return res.json({message:"Payment already recorded", data:payment, replay});
+        const feeWithStudent = payment.fee;
         const stName = feeWithStudent?.student ? `${feeWithStudent.student.name} (#${feeWithStudent.student.admissionno || feeWithStudent.student.id})` : `Student Fee ID #${targetFeeId}`;
         const feeCategory = feeWithStudent ? feeWithStudent.title || feeWithStudent.type : 'Fee';
 
@@ -1398,20 +1385,16 @@ router.post("/create-payment", auth, async(req: AuthRequest, res: Response) => {
             req,
             action: "CREATE_PAYMENT",
             tag: "FEE",
-            details: `[FEE PAYMENT RECORDED] Performed by ${req.user.name || req.user.role} (${req.user.role}). Recorded ${method ? method.toUpperCase() : "CASH"} payment of ₹${Number(amount).toLocaleString('en-IN')} towards ${feeCategory} for ${stName}. Outstanding due decreased by -₹${Number(amount).toLocaleString('en-IN')}.${noteText ? ` Notes: ${noteText}` : ''}`,
+            details: `[FEE PAYMENT RECORDED] Performed by ${req.user.name || req.user.role} (${req.user.role}). Recorded ${normalizedMethod} ${normalizedStatus} payment of ₹${Number(amount).toLocaleString('en-IN')} towards ${feeCategory} for ${stName}. ${verified ? "Outstanding reduced by ₹" + parsedAmount.toLocaleString("en-IN") : "Outstanding unchanged"}.${noteText ? ` Notes: ${noteText}` : ''}`,
             entityType: "Payment",
             entityId: payment.id,
         });
 
-        serverCache.invalidate("get-fees");
-        serverCache.invalidate("get-students");
-
         res.json({message: "Successfully created payment", data: payment})
 
     } catch(err) {
-        console.log(err)
         const statusCode = Number((err as any)?.statusCode) || 500;
-        return res.status(statusCode).json({message: (err as any)?.message || "Error creating payment details"})
+        return res.status(statusCode).json({message: statusCode === 500 ? "Could not record payment." : (err as Error).message})
     }
 })
 
@@ -1505,49 +1488,42 @@ router.put("/update-payment/:id", auth, async(req: AuthRequest, res: Response) =
             return res.status(400).json({message: "Invalid payment id"});
         }
 
-        const payment_ = await prisma.payment.findUnique({
-            where : {id: paymentId}
-        })
-
-        if (!payment_) {
-            return res.status(404).json({message: "Payment data not existed, Contact developer"});
-        }
-        const normalizedMethod = String(method || payment_.method || "CASH").toUpperCase();
-        const normalizedStatus = String(status || payment_.status || "SUCCESS").toUpperCase();
-        if (parsedAmount === null || !["CASH", "ONLINE"].includes(normalizedMethod) || !["PENDING", "SUCCESS", "REJECTED"].includes(normalizedStatus)) {
-            return res.status(400).json({ message: "Invalid payment amount, method, or status." });
-        }
-
-        const targetFeeId = feeId === undefined || feeId === null ? payment_.feeId : Number(feeId);
-        if (!Number.isInteger(targetFeeId) || targetFeeId <= 0 || targetFeeId !== payment_.feeId) {
-            return res.status(400).json({ message: "A payment cannot be moved to another fee record." });
-        }
-        if (normalizedStatus === "SUCCESS") {
-            const fee = await prisma.fee.findUnique({ where: { id: payment_.feeId }, include: { payments: { select: { id: true, amount: true, status: true } } } });
-            if (!fee) return res.status(404).json({ message: "Fee record not found." });
-            const paidExcludingCurrent = fee.payments.filter((item) => item.id !== paymentId && item.status === "SUCCESS").reduce((sum, item) => sum + Number(item.amount), 0);
-            const remaining = Math.max(0, Number(fee.total) - paidExcludingCurrent);
-            if (parsedAmount > remaining + 0.005) {
-                return res.status(422).json({ message: `Payment exceeds the remaining balance of ₹${remaining.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}.` });
-            }
-        }
-
-        const updatedPayment = await prisma.payment.update({
-            where: {id: paymentId},
-            data: {
-                feeId: targetFeeId,
-                amount: parsedAmount,
-                method: normalizedMethod as any,
-                status: normalizedStatus as any,
-                screenshot,
-                verifiedById: authUserId
-            },
-
-            include: {
-                fee: true,
-                verifiedBy: true
-            }
-        })
+        if (parsedAmount === null || (screenshot != null && typeof screenshot !== "string"))
+            return res.status(400).json({message:"Invalid payment amount or notes."});
+        const {payment_, updatedPayment} = await prisma.$transaction(async tx => {
+            const row = await tx.payment.findUnique({where:{id:paymentId},select:{feeId:true}});
+            if (!row) throw ledgerError("Payment not found.",404);
+            await tx.$queryRaw`SELECT id FROM "Fee" WHERE id = ${row.feeId} FOR UPDATE`;
+            const payment_ = await tx.payment.findUnique({where:{id:paymentId}});
+            if (!payment_ || payment_.feeId !== row.feeId) throw ledgerError("Payment changed. Refresh the ledger.",409);
+            if (feeId != null && Number(feeId) !== row.feeId)
+                throw ledgerError("A payment cannot be moved to another fee record.",400);
+            const nextMethod = String(method ?? payment_.method).toUpperCase();
+            const nextStatus = String(status ?? payment_.status).toUpperCase();
+            if (!["CASH","ONLINE"].includes(nextMethod) || !["SUCCESS","PENDING","REJECTED"].includes(nextStatus))
+                throw ledgerError("Invalid payment method or status.",400);
+            if (payment_.amount.eq(parsedAmount) && payment_.method === nextMethod && payment_.status === nextStatus
+                && (screenshot === undefined || payment_.screenshot === screenshot))
+                return {payment_, updatedPayment:payment_};
+            const verified = nextStatus === "SUCCESS";
+            if (verified) await checkBalance(tx, row.feeId, parsedAmount, paymentId);
+            // Keep an unversioned legacy receipt before issuing a corrected one.
+            if (payment_.status === "SUCCESS" && !await tx.feeReceipt.findFirst({
+                where:{paymentId},select:{revision:true},
+            })) await issueReceipt(tx, payment_, true);
+            const updatedPayment = await tx.payment.update({
+                where:{id:paymentId},
+                data:{amount:parsedAmount, method:nextMethod as "CASH" | "ONLINE",
+                    status:nextStatus as "SUCCESS" | "PENDING" | "REJECTED", screenshot,
+                    verifiedById:verified ? authUserId : null, verifiedAt:verified ? new Date() : null},
+                include:{fee:true,verifiedBy:{select:{id:true,name:true}}},
+            });
+            await issueReceipt(tx, updatedPayment);
+            return {payment_, updatedPayment};
+        });
+        serverCache.invalidate("get-fees");
+        serverCache.invalidate("get-students");
+        if (payment_ === updatedPayment) return res.json({message:"Payment unchanged", data:updatedPayment});
 
         const oldAmt = Number(payment_.amount) || 0;
         const newAmt = Number(amount) || 0;
@@ -1558,15 +1534,15 @@ router.put("/update-payment/:id", auth, async(req: AuthRequest, res: Response) =
             req,
             action: "UPDATE_PAYMENT",
             tag: "FEE",
-            details: `[FEE PAYMENT UPDATED] Performed by ${req.user.name || req.user.role} (${req.user.role}). Updated Payment ID #${paymentId} for Fee ID #${feeId || payment_.feeId}. Payment ${amtChangeStr} (Previous: ₹${oldAmt.toLocaleString('en-IN')}, New: ₹${newAmt.toLocaleString('en-IN')}). Method: ${method}, Status: ${status}.`,
+            details: `[FEE PAYMENT UPDATED] Performed by ${req.user.name || req.user.role} (${req.user.role}). Updated Payment ID #${paymentId} for Fee ID #${feeId || payment_.feeId}. Payment ${amtChangeStr} (Previous: ₹${oldAmt.toLocaleString('en-IN')}, New: ₹${newAmt.toLocaleString('en-IN')}). Method: ${updatedPayment.method}, Status: ${payment_.status} → ${updatedPayment.status}.`,
             entityType: "Payment",
             entityId: paymentId,
         });
 
         res.json({message: "Payment details updated successfully", data: updatedPayment});
     } catch (err) {
-        console.log(err)
-        return res.status(403).json({message: "Error updating payment details, Contact developer"});
+        if ((err as any)?.statusCode) return res.status((err as any).statusCode).json({message:(err as Error).message});
+        return res.status(500).json({message:"Could not update the payment."});
     }
 })
 

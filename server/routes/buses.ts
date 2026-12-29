@@ -2,6 +2,7 @@ import express, { Response } from "express";
 import prisma from "../prisma/client";
 import { AuthRequest, auth, isExecutiveRole } from "../middleware/auth";
 import { serverCache } from "../utils/cache";
+import { fleetEntry } from "../lib/busFleet";
 
 const router = express.Router();
 router.use(auth);
@@ -11,6 +12,38 @@ function parseRoute(value: unknown): string[] | null {
   if (!Array.isArray(value) || value.length > 40 || value.some(item => typeof item !== "string")) return null;
   return value.map(item => item.trim()).filter(Boolean);
 }
+
+router.get("/fleet", async (req: AuthRequest, res: Response) => {
+  res.set("Cache-Control", "private, no-store");
+  if (!canManage(req)) return res.status(403).json({ message: "Bus access denied" });
+  const locate = req.query.locate === undefined ? null : Number(req.query.locate);
+  if (locate !== null && (!Number.isSafeInteger(locate) || locate < 1)) {
+    return res.status(400).json({ message: "Invalid bus ID" });
+  }
+  try {
+    const permission = await prisma.userPermission.findUnique({
+      where: { userId_module: { userId: Number(req.user.userId), module: "bus" } },
+      select: { isAllowed: true },
+    });
+    if (permission?.isAllowed === false) return res.status(403).json({ message: "Bus access denied" });
+    const buses = await prisma.bus.findMany({
+      orderBy: { id: "asc" },
+      select: {
+        id: true, busNumber: true, routeName: true, route: true,
+        driverName: true, phone: true, driverUserId: true,
+        driverUser: { select: { name: true, driver: { select: { phone: true } } } },
+        trips: {
+          where: { status: "ACTIVE" }, orderBy: { startedAt: "desc" }, take: 1,
+          select: { driverUserId: true, period: true, lastPingAt: true, latitude: true, longitude: true },
+        },
+      },
+    });
+    const now = Date.now();
+    return res.json({ data: buses.map(bus => fleetEntry(bus, locate, now)) });
+  } catch {
+    return res.status(500).json({ message: "Could not load buses" });
+  }
+});
 
 router.post("/", async (req: AuthRequest, res: Response) => {
   if (!canManage(req)) return res.status(403).json({ message: "You are not allowed to manage buses" });

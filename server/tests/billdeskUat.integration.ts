@@ -40,6 +40,7 @@ async function run() {
   let missingTransaction = false;
   let unrelated404 = false;
   let rejectOrder = false;
+  let closeDuringCreate = false;
   let callbackDuringRetrieve = false;
   const traces = new Set<string>();
   const wire = new Map<string, string>();
@@ -86,6 +87,12 @@ async function run() {
           { status: 401 },
         );
       issuedReturn = payload.ru;
+      if (closeDuringCreate) {
+        closeDuringCreate = false;
+        await db.billDeskUatOrder.update({
+          where: { id: payload.orderid }, data: { status: "CANCEL_REQUESTED" },
+        });
+      }
       creates++;
       tx = {
         mercid: payload.mercid,
@@ -213,10 +220,20 @@ async function run() {
       .checkoutUrl;
     const launch =
       local + new URL(link).pathname.replace("/payments/billdesk", "");
-    assert.match(await (await fetch(launch)).text(), /name="merchantid"/);
+    assert.equal((await fetch(launch, { method: "HEAD" })).status, 204);
+    for (const name of ["Purpose", "Sec-Purpose"]) {
+      assert.equal((await fetch(launch, { headers: { [name]: "prefetch" } })).status, 204);
+    }
+    const landing = await (await fetch(launch)).text();
+    assert.match(landing, /Continue to BillDesk/);
+    assert.doesNotMatch(landing, /signed-token/);
+    const claims = await Promise.all([1, 2].map(() => fetch(launch, { method: "POST" })));
+    assert.deepEqual(claims.map(r => r.status).sort(), [200, 410]);
+    assert.match(await claims.find(r => r.ok)!.text(), /name="merchantid"/);
     assert.equal((await fetch(launch)).status, 410);
     const popup=readReturnState(returnCookie({orderId:tx.orderid,studentId:st.id,feeId:f.id,channel:"popup"}))!;
     assert.equal(new URL(appReturnUrl(popup)).searchParams.get("checkoutPopup"),"1");
+    assert.equal(new URL(appReturnUrl(popup)).searchParams.get("orderId"),tx.orderid);
     const notify = async () =>
       fetch(local + "/webhook", {
         method: "POST",
@@ -294,16 +311,16 @@ async function run() {
       auth_status: "0300",
     };
     const form = new URLSearchParams({ transaction_response: await seal(tx) });
-    assert.equal(
-      (
-        await fetch(local + "/return", {
-          method: "POST",
-          body: form,
-          redirect: "manual",
-        })
-      ).status,
-      303,
-    );
+    const returned = await fetch(local + "/return", {
+      method: "POST", body: form, redirect: "manual",
+    });
+    assert.equal(returned.status, 303);
+    assert.equal(new URL(returned.headers.get("location")!).searchParams.get("orderId"), old.id);
+    const historical = await (await fetch(path + "?orderId=" + old.id, { headers })).json();
+    assert.equal(historical.orderId, old.id);
+    assert.equal(historical.status, "FAILED");
+    assert.equal((await fetch(path + "?orderId=missing", { headers })).status, 404);
+    assert.equal((await fetch(path + "?orderId=a&orderId=b", { headers })).status, 400);
     assert.equal((await db.billDeskUatOrder.findUniqueOrThrow({where:{id:old.id}})).status, "FAILED");
     assert.equal((await notify()).status, 200);
     await checkDueOrders();
@@ -328,6 +345,7 @@ async function run() {
       },
     });
     const otherPath = local + "/students/" + st.id + "/fees/" + otherFee.id;
+    assert.equal((await fetch(otherPath + "?orderId=" + old.id, { headers })).status, 404);
     const start = () =>
       fetch(otherPath, {
         method: "POST",
@@ -351,12 +369,12 @@ async function run() {
     assert.equal((await current()).status,"PENDING");
     await close(tx.orderid);
     assert.equal((await current()).status,"CANCEL_REQUESTED");
-    const ageAndCheck = async (age: number) => {
+    const ageAndCheck = async (age: number, checkoutUntil = new Date(0)) => {
       const first = await db.billDeskExchange.findFirst({where:{orderId:tx.orderid,source:"transactions/get"},
         orderBy:{createdAt:"asc"}, select:{id:true}});
       if (first) await db.billDeskExchange.update({where:{id:first.id},data:{createdAt:new Date(Date.now()-age+1000)}});
       await db.billDeskUatOrder.update({where:{id:tx.orderid},data:{
-        createdAt:new Date(Date.now()-age),checkoutUntil:new Date(0),nextCheck:new Date(0),
+        createdAt:new Date(Date.now()-age),checkoutUntil,nextCheck:new Date(0),
       }});
       await checkDueOrders();
     };
@@ -364,8 +382,12 @@ async function run() {
     await ageAndCheck(30000);
     assert.equal((await current()).status,"CANCEL_REQUESTED");
     unrelated404 = false;
-    await ageAndCheck(30000);
+    await ageAndCheck(30000, new Date(Date.now() + 60000));
     assert.equal((await current()).status,"CANCELLED");
+    assert.ok((await current()).retryAfterMs > 0);
+    assert.equal((await start()).status,409);
+    await db.billDeskUatOrder.update({where:{id:tx.orderid},data:{checkoutUntil:new Date(0)}});
+    assert.equal((await current()).retryAfterMs,0);
     assert.equal((await start()).status,201);
     await ageAndCheck(7200000);
     assert.equal((await current()).status,"PENDING");
@@ -373,9 +395,18 @@ async function run() {
     assert.equal((await current()).status,"CANCELLED");
     assert.equal((await start()).status,201);
     const cookie = returnCookie({orderId:tx.orderid,studentId:st.id,feeId:otherFee.id,channel:"app"});
+    for (const orderid of [undefined, old.id]) {
+      const body = new URLSearchParams({terminal_state:"111"});
+      if (orderid) body.set("orderid", orderid);
+      const ambiguous = await fetch(local + "/return", {
+        method:"POST", redirect:"manual", headers:{cookie:"idps_bd="+cookie}, body,
+      });
+      assert.equal(ambiguous.status, 400);
+      assert.equal((await current()).status, "PENDING");
+    }
     const terminal = await fetch(local + "/return", {
       method:"POST", redirect:"manual", headers: {cookie:"idps_bd="+cookie},
-      body:new URLSearchParams({terminal_state:"111"}),
+      body:new URLSearchParams({terminal_state:"111",orderid:tx.orderid}),
     });
     assert.equal(terminal.status,200);
     assert.equal((await current()).status,"CANCEL_REQUESTED");
@@ -417,7 +448,9 @@ async function run() {
     const native = await fetch(local+"/return",{
       method:"POST",body:new URLSearchParams({transaction_response:raw}),redirect:"manual",
     });
-    assert.match(await native.text(), /idpsparent:\/\/payments\/return/);
+    const nativePage = await native.text();
+    assert.match(nativePage, /idpsparent:\/\/payments\/return/);
+    assert.ok(nativePage.includes("orderId=" + tx.orderid));
     assert.equal(await db.billDeskWebhookEvent.count({where:{orderId:tx.orderid}}),0);
     const ru = await db.billDeskExchange.findFirstOrThrow({where:{orderId:tx.orderid,source:"return"}});
     assert.equal(await readArchive(ru.responseBody!),raw);
@@ -446,6 +479,19 @@ async function run() {
     assert.equal(failure.confirmed, false);
     assert.equal(await db.billDeskWebhookEvent.count({where:{orderId:tx.orderid}}),1);
     assert.equal(await db.payment.count(), 0);
+    // A school payment reduces the amount available for the next checkout.
+    await db.payment.create({data:{feeId:otherFee.id, amount:90, method:"CASH", status:"SUCCESS"}});
+    assert.equal((await fetch(otherPath, {
+      method:"POST", headers, body:JSON.stringify({amount:"10.01"}),
+    })).status, 400);
+    closeDuringCreate = true;
+    const raced = await start();
+    assert.equal(raced.status, 409);
+    assert.equal((await raced.json()).checkoutUrl, undefined);
+    const cancelled = await db.billDeskUatOrder.findUniqueOrThrow({where:{id:tx.orderid}});
+    assert.equal(cancelled.status, "CANCEL_REQUESTED");
+    assert.equal(cancelled.checkoutHash, null);
+    assert.equal(cancelled.checkoutData, null);
     assert.ok(gets >= 4);
     console.log(
       "BillDesk UAT checkout, verification, deduplication, late success and refund drill passed.",

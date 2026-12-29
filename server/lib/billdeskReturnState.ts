@@ -45,6 +45,7 @@ export function appReturnUrl(state: ReturnState) {
   const target = new URL("/payments/start", "https://parent.idpskovvur.com");
   target.searchParams.set("studentId", String(state.studentId));
   target.searchParams.set("feeId", String(state.feeId));
+  target.searchParams.set("orderId", state.orderId);
   target.searchParams.set("paymentReturn", "1");
   if(state.channel==="popup")target.searchParams.set("checkoutPopup","1");
   return state.channel === "app"

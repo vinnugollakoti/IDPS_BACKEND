@@ -213,6 +213,16 @@ router.get("/get-buses", auth, listPage("busNumber", ["busNumber", "routeName"])
         if (!isStaffRole(req.user.role)) {
             return res.status(403).json({ message: "UnAuthorized request" });
         }
+        // Teachers only use this list to choose transport in the student editor.
+        if (req.user.role === "TEACHER") {
+            const options = await prisma.bus.findMany({
+                where: pageFilter(res.locals.page),
+                select: { id: true, busNumber: true, routeName: true },
+                orderBy: { id: "asc" },
+                ...pageQuery(res.locals.page),
+            });
+            return res.json({ message: "Fetched bus options", ...listRows(options, res.locals.page) });
+        }
         const buses = await prisma.bus.findMany({
             where: pageFilter(res.locals.page),
             include: {
@@ -395,12 +405,8 @@ router.get("/get-fees", auth, listPage("title", ["title", "createdAt", "total"])
             };
         }
 
-        const feeCacheKey = `get-fees:${req.user.role}:${authUserId}`;
-        const cachedFees = !res.locals.page && serverCache.get(feeCacheKey);
-        if (cachedFees) {
-            return res.json({message: "Fetched fees successfully", data: cachedFees});
-        }
-
+        res.set("Cache-Control","private, no-store");
+        const parentView = req.user.role === "PARENT";
         const fees = await prisma.fee.findMany({
             where: { AND: [where, pageFilter(res.locals.page)] },
             include: {
@@ -410,8 +416,12 @@ router.get("/get-fees", auth, listPage("title", ["title", "createdAt", "total"])
                     }
                 },
                 payments: {
-                    include: {
-                        verifiedBy: true
+                    where: parentView ? {status:"SUCCESS"} : undefined,
+                    select: {
+                        id:true, feeId:true, amount:true, method:true, status:true, createdAt:true, updatedAt:true,
+                        verifiedAt:true, verifiedById:!parentView, screenshot:!parentView,
+                        verifiedBy:parentView ? false : {select:{id:true,name:true}},
+                        receipts:parentView ? false : {orderBy:{revision:"desc"}, take:1, select:{revision:true,snapshot:true}},
                     },
                     orderBy: {
                         createdAt: "desc"
@@ -424,7 +434,6 @@ router.get("/get-fees", auth, listPage("title", ["title", "createdAt", "total"])
             ...pageQuery(res.locals.page)
         });
 
-        if (!res.locals.page) serverCache.set(feeCacheKey, fees, 30);
         return res.json({message: "Fetched fees successfully", ...listRows(fees, res.locals.page)});
     } catch(err) {
         console.log(err)

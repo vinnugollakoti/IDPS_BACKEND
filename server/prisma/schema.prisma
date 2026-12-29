@@ -612,6 +612,8 @@ model Payment {
   method     PaymentMethod
   status     PaymentStatus
   screenshot String?
+  importKey  String? @unique
+  receipts   FeeReceipt[]
 
   verifiedById Int?
   verifiedBy   User?     @relation(fields: [verifiedById], references: [id])
@@ -624,6 +626,24 @@ model Payment {
   @@index([feeId])
   @@index([status])
   @@index([verifiedById])
+}
+
+// One command per logical staff submission, committed with the ledger write.
+model FeeWrite {
+  key         String @id
+  fingerprint String
+  entityId    Int
+  createdAt   DateTime @default(now())
+}
+
+model FeeReceipt {
+  paymentId Int
+  payment   Payment @relation(fields: [paymentId], references: [id])
+  revision  Int
+  snapshot  Json
+  issuedAt  DateTime @default(now())
+
+  @@id([paymentId, revision])
 }
 
 model Expense {
